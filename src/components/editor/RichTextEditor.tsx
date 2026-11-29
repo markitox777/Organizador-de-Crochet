@@ -32,16 +32,14 @@ const FontSize = Extension.create({
 type Props = {
   elementId: string;
   content: string;
+  editable?: boolean;
   onChange: (html: string) => void;
   onEditorReady: (id: string, editor: Editor | null) => void;
   onEditorStateChange: () => void;
 };
 
 function prepareContent(value: string): string {
-  // Mantiene HTML enriquecido y convierte texto antiguo en párrafos seguros.
-  if (/^\s*<(p|h[1-6]|ul|ol|blockquote|div|pre)\b/i.test(value)) {
-    return value;
-  }
+  if (/^\s*<(p|h[1-6]|ul|ol|blockquote|div|pre)\b/i.test(value)) return value;
   const escaped = value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -53,6 +51,7 @@ function prepareContent(value: string): string {
 export default function RichTextEditor({
   elementId,
   content,
+  editable = true,
   onChange,
   onEditorReady,
   onEditorStateChange
@@ -66,6 +65,7 @@ export default function RichTextEditor({
   const editor = useEditor({
     extensions: [StarterKit, TextStyle, Color, FontFamily, FontSize],
     content: prepareContent(content),
+    editable,
     onUpdate: ({ editor }) => {
       const html = editor.getHTML();
       lastEmittedRef.current = html;
@@ -88,6 +88,14 @@ export default function RichTextEditor({
   }, [editor, elementId, onEditorReady]);
 
   useEffect(() => {
+    if (!editor || editor.isEditable === editable) return;
+    editor.setEditable(editable, false);
+    if (editable) editor.commands.focus('end');
+    else editor.commands.blur();
+    onStateRef.current();
+  }, [editor, editable]);
+
+  useEffect(() => {
     if (!editor || content === lastEmittedRef.current) return;
     const prepared = prepareContent(content);
     if (editor.getHTML() !== prepared) {
@@ -96,7 +104,7 @@ export default function RichTextEditor({
   }, [editor, content]);
 
   return (
-    <div className="kuro-rich-text-editor">
+    <div className="kuro-rich-text-editor" style={editable ? undefined : { pointerEvents: 'none', userSelect: 'none' }}>
       <EditorContent editor={editor} />
     </div>
   );

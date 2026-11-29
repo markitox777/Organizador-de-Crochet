@@ -1549,3 +1549,72 @@
   .kuro-editor .kuro-paper-option { transition: none; }
 }
 /* ===== FIN kurotexPaperPinkMinimal3.css ===== */
+
+/* KUROTEX - acabado de formato Canva */
+.kuro-top-text-format > button,
+.kuro-top-text-format .kuro-format-color > button {
+  appearance: none;
+  min-height: 34px;
+  padding: 7px 12px;
+  border: 1px solid #edc4d8;
+  border-radius: 10px;
+  background: #fff;
+  color: #92536f;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.kuro-top-text-format .kuro-format-color > button {
+  background: #fbe3ef;
+}
+.kuro-top-text-format > button:hover:not(:disabled),
+.kuro-top-text-format .kuro-format-color > button:hover:not(:disabled) {
+  background: #f7d2e5;
+  border-color: #d981a9;
+}
+.kuro-top-text-format button:focus-visible {
+  outline: 2px solid #b95a89;
+  outline-offset: 2px;
+}
+.kuro-top-text-format button:disabled {
+  opacity: .5;
+  cursor: default !important;
+}
+.kuro-top-text-format > div:not(.kuro-format-actions) {
+  padding: 3px 0;
+  font-size: 12px;
+  color: #92536f;
+}
+.kuro-top-text-format button[aria-label^="Aplicar color "] {
+  flex: 0 0 auto;
+  transition: transform .15s, box-shadow .15s;
+}
+.kuro-top-text-format button[aria-label^="Aplicar color "]:hover:not(:disabled) {
+  transform: scale(1.12);
+  box-shadow: 0 0 0 2px #eac4d8;
+}
+@media (max-width: 700px) {
+  .kuro-top-text-format {
+    gap: 8px;
+    padding: 10px 12px;
+  }
+  .kuro-top-text-format .kuro-format-font {
+    max-width: 100%;
+  }
+  .kuro-top-text-format .kuro-format-font select {
+    max-width: 145px;
+  }
+  .kuro-top-text-format > .kuro-format-help {
+    flex-basis: 100%;
+  }
+  .kuro-top-text-format > button,
+  .kuro-top-text-format .kuro-format-color > button {
+    min-height: 40px;
+  }
+  .kuro-top-text-format button[aria-label^="Aplicar color "] {
+    width: 34px !important;
+    height: 34px !important;
+  }
+}

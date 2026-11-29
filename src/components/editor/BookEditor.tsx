@@ -43,6 +43,7 @@ import type {
 import '../../styles/kurotexEditorConsolidado.css';
 import PageThumbnails from './PageThumbnails';
 import RichTextEditor from './RichTextEditor';
+import { getRecentColors, rememberColor } from '../../services/editorPreferencesService';
 
 type Interaction = {
   id: string;
@@ -56,6 +57,14 @@ type Interaction = {
   pointerId: number;
   pageIndex: number;
   pageHeight: number;
+  textScale?: {
+    editor: Editor;
+    baseSize: number;
+    runs: { from: number; to: number; size: number }[];
+    min: number;
+    max: number;
+    last: number;
+  };
 };
 
 type SaveStatus =
@@ -203,8 +212,9 @@ function AutoGrowTextBox({
   pageHeight,
   pageRef,
   onChange,
-  onHeightChange,
+  onSizeChange,
   onSelect,
+  editable,
   onEditorReady,
   onEditorStateChange
 }: {
@@ -212,21 +222,23 @@ function AutoGrowTextBox({
   pageHeight: number;
   pageRef: React.RefObject<HTMLDivElement | null>;
   onChange: (html: string) => void;
-  onHeightChange: (height: number) => void;
+  onSizeChange: (width: number, height: number) => void;
   onSelect: () => void;
+  editable: boolean;
   onEditorReady: (id: string, editor: Editor | null) => void;
   onEditorStateChange: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const heightRef = useRef(element.height);
-  const heightChangeRef = useRef(onHeightChange);
-  heightRef.current = element.height;
-  heightChangeRef.current = onHeightChange;
+  const sizeRef = useRef({ width: element.width, height: element.height });
+  const sizeChangeRef = useRef(onSizeChange);
+  sizeRef.current = { width: element.width, height: element.height };
+  sizeChangeRef.current = onSizeChange;
 
   useEffect(() => {
     const container = containerRef.current;
     const content = container?.querySelector<HTMLElement>('.kuro-rich-text-content');
     if (!container || !content) return;
+    content.style.minHeight = '0';
 
     let frame = 0;
     const measure = () => {
@@ -235,31 +247,47 @@ function AutoGrowTextBox({
         const pageWidth = pageRef.current?.clientWidth ?? PAGE_WIDTH;
         if (!pageWidth) return;
         const scale = pageWidth / PAGE_WIDTH;
-        // El texto usa píxeles CSS reales, mientras que el cuadro guarda
-        // su altura en unidades lógicas de la hoja.
-        const requiredPixels = Math.max(content.scrollHeight, content.getBoundingClientRect().height);
-        const desired = Math.max(12, Math.ceil((requiredPixels + 2) / scale));
-        const available = Math.max(12, pageHeight - element.y);
-        const next = Math.min(desired, available);
-        if (Math.abs(next - heightRef.current) > 2) {
-          heightRef.current = next;
-          heightChangeRef.current(next);
+        // Medir una copia invisible, sin modificar el contenido ni el cursor de Tiptap.
+        const probe = content.cloneNode(true) as HTMLElement;
+        probe.removeAttribute('contenteditable');
+        probe.setAttribute('aria-hidden', 'true');
+        Object.assign(probe.style, {
+          position: 'absolute', left: '0', top: '0', visibility: 'hidden',
+          pointerEvents: 'none', width: 'max-content', maxWidth: 'none',
+          minWidth: '0', height: 'auto', minHeight: '0', maxHeight: 'none',
+          overflow: 'visible', margin: '0'
+        });
+        content.parentElement!.appendChild(probe);
+        try {
+          const maxWidth = Math.max(1, PAGE_WIDTH - element.x);
+          const width = Math.min(maxWidth, Math.max(24, Math.ceil((probe.offsetWidth + 2) / scale)));
+          probe.style.width = `${width * scale}px`;
+          const height = Math.min(Math.max(1, pageHeight - element.y),
+            Math.max(12, Math.ceil((Math.max(probe.scrollHeight, probe.offsetHeight) + 2) / scale)));
+          if (Math.abs(width - sizeRef.current.width) > 1 || Math.abs(height - sizeRef.current.height) > 1) {
+            sizeRef.current = { width, height };
+            sizeChangeRef.current(width, height);
+          }
+        } finally {
+          probe.remove();
         }
       });
     };
 
     const observer = new ResizeObserver(measure);
     observer.observe(content);
+    observer.observe(container);
     if (pageRef.current) observer.observe(pageRef.current);
     const mutations = new MutationObserver(measure);
     mutations.observe(content, { childList: true, characterData: true, subtree: true, attributes: true });
+    mutations.observe(container, { attributes: true, attributeFilter: ['style'] });
     measure();
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
       mutations.disconnect();
     };
-  }, [element.id, element.y, pageHeight, pageRef]);
+  }, [element.id, element.x, element.y, pageHeight, pageRef]);
 
   return (
     <div
@@ -274,13 +302,16 @@ function AutoGrowTextBox({
         color: element.textStyle?.color ?? '#514750'
       }}
       onPointerDown={event => {
-        event.stopPropagation();
-        onSelect();
+        if (editable) {
+          event.stopPropagation();
+          onSelect();
+        }
       }}
     >
       <RichTextEditor
         elementId={element.id}
         content={element.content}
+        editable={editable}
         onChange={onChange}
         onEditorReady={onEditorReady}
         onEditorStateChange={onEditorStateChange}
@@ -311,6 +342,13 @@ export default function BookEditor({
     string | null
   >(null);
 
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [recentColors, setRecentColors] = useState<string[]>([]);
+  const [colorError, setColorError] = useState('');
+  const [colorDraft, setColorDraft] = useState('#e87ab1');
+  const colorQueue = useRef<Promise<void>>(Promise.resolve());
+  const colorGeneration = useRef(0);
+  const lastTap = useRef<{ id: string; time: number; x: number; y: number } | null>(null);
   const [paperPanelOpen, setPaperPanelOpen] =
     useState(false);
 
@@ -403,6 +441,25 @@ export default function BookEditor({
       active = false;
     };
   }, [bookId, ownerId]);
+
+  useEffect(() => {
+    const generation = ++colorGeneration.current;
+    setRecentColors([]);
+    setColorError('');
+    const uid = ownerRef.current;
+    if (bookLoaded && uid) {
+      void getRecentColors(uid).then(colors => {
+        if (generation === colorGeneration.current) setRecentColors(colors);
+      }).catch(() => {
+        if (generation === colorGeneration.current) setColorError('No se pudieron cargar los colores recientes.');
+      });
+    }
+    return () => { colorGeneration.current++; };
+  }, [bookLoaded, bookId, ownerId]);
+
+  useEffect(() => {
+    if (editingId !== selectedId) setEditingId(null);
+  }, [editingId, selectedId]);
 
   // Guardar únicamente cambios reales, en orden y con el propietario capturado.
   useEffect(() => {
@@ -615,6 +672,7 @@ export default function BookEditor({
       )
     }));
 
+    setEditingId(null);
     setSelectedId(null);
   };
 
@@ -671,6 +729,29 @@ export default function BookEditor({
       const deltaX = (event.clientX - interaction.pointerX) / scale;
       const deltaY = (event.clientY - interaction.pointerY) / scale;
 
+      // Escalar desde las medidas originales, no desde el movimiento anterior.
+      const text = interaction.textScale;
+      let textFactor: number | undefined;
+      if (interaction.mode === 'resize' && text) {
+        const w = Math.max(1, interaction.startWidth);
+        const h = Math.max(1, interaction.startHeight);
+        const requested = 1 + (deltaX * w + deltaY * h) / (w * w + h * h);
+        textFactor = Math.max(text.min, Math.min(text.max, requested));
+        if (textFactor === text.last) return;
+        text.last = textFactor;
+        const editor = text.editor;
+        if (editor.isDestroyed) return;
+        const markType = editor.schema.marks.textStyle;
+        if (!markType) return;
+        const tr = editor.state.tr;
+        for (const run of text.runs) {
+          const size = `${Math.max(10, Math.min(72, Math.round(run.size * textFactor)))}px`;
+          const attrs = editor.state.doc.resolve(run.from).nodeAfter?.marks.find(mark => mark.type === markType)?.attrs ?? {};
+          tr.addMark(run.from, run.to, markType.create({ ...attrs, fontSize: size }));
+        }
+        if (tr.docChanged) editor.view.dispatch(tr);
+      }
+
       setPages(previous => previous.map((page, index) => {
         if (index !== interaction.pageIndex) return page;
         let changed = false;
@@ -699,6 +780,16 @@ export default function BookEditor({
             const scale = Math.max(minScale, Math.min(maxScale, requestedScale));
             width = w * scale;
             height = h * scale;
+          } else if (text && textFactor !== undefined) {
+            const width = interaction.startWidth * textFactor;
+            const height = interaction.startHeight * textFactor;
+            const fontSize = Math.max(10, Math.min(72, Math.round(text.baseSize * textFactor)));
+            const textStyle = item.textStyle ?? {
+              variant: 'normal' as const, fontFamily: 'Arial, sans-serif',
+              fontSize: 16, color: '#514750', bold: false
+            };
+            changed = true;
+            return { ...item, width, height, textStyle: { ...textStyle, fontSize } };
           } else {
             width = Math.max(80, Math.min(PAGE_WIDTH - interaction.startX,
               Math.round(interaction.startWidth + deltaX)));
@@ -745,7 +836,27 @@ export default function BookEditor({
       focused.blur();
     }
 
+    let textScale: Interaction['textScale'];
+    if (mode === 'resize' && element.type === 'text') {
+      const editor = editors.get(element.id);
+      if (!editor || editor.isDestroyed) return;
+      const baseSize = element.textStyle?.fontSize ?? 16;
+      const runs: { from: number; to: number; size: number }[] = [];
+      editor.state.doc.descendants((node, pos) => {
+        if (!node.isText) return;
+        const raw = node.marks.find(mark => mark.type.name === 'textStyle')?.attrs.fontSize;
+        const parsed = typeof raw === 'string' ? Number.parseFloat(raw) : baseSize;
+        runs.push({ from: pos, to: pos + node.nodeSize, size: Number.isFinite(parsed) && parsed > 0 ? parsed : baseSize });
+      });
+      const sizes = [baseSize, ...runs.map(run => run.size)];
+      const max = Math.max(0.01, Math.min(72 / Math.max(...sizes),
+        (PAGE_WIDTH - element.x) / Math.max(1, element.width),
+        (pageHeight - element.y) / Math.max(1, element.height)));
+      const min = Math.min(max, Math.max(10 / Math.min(...sizes), 24 / Math.max(1, element.width)));
+      textScale = { editor, baseSize, runs, min, max, last: 1 };
+    }
     interactionRef.current = {
+      textScale,
       id: element.id,
       mode,
       pointerId: event.pointerId,
@@ -758,6 +869,7 @@ export default function BookEditor({
       startWidth: element.width,
       startHeight: element.height
     };
+    setEditingId(null);
     setSelectedId(element.id);
     // El propio control conserva el puntero; los movimientos se procesan en window.
     try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* navegador sin captura */ }
@@ -772,6 +884,7 @@ export default function BookEditor({
     ]);
 
     setPageIndex(nextIndex);
+    setEditingId(null);
     setSelectedId(null);
     setMobilePagesOpen(false);
     setMobileToolsOpen(false);
@@ -788,6 +901,7 @@ export default function BookEditor({
 
     // Cerrar cualquier edición o arrastre activo antes de cambiar de hoja.
     interactionRef.current = null;
+    setEditingId(null);
     setSelectedId(null);
     setMobilePagesOpen(false);
     setMobileToolsOpen(false);
@@ -816,6 +930,7 @@ export default function BookEditor({
     };
 
     interactionRef.current = null;
+    setEditingId(null);
     setSelectedId(null);
     setMobilePagesOpen(false);
     setMobileToolsOpen(false);
@@ -834,6 +949,7 @@ export default function BookEditor({
     if (target < 0 || target >= pages.length) return;
 
     interactionRef.current = null;
+    setEditingId(null);
     setSelectedId(null);
     setPages(previous => {
       if (index >= previous.length || target >= previous.length) return previous;
@@ -851,6 +967,7 @@ export default function BookEditor({
 
   const changePage = (index: number) => {
     setPageIndex(index);
+    setEditingId(null);
     setSelectedId(null);
     setMobilePagesOpen(false);
     setMobileToolsOpen(false);
@@ -865,10 +982,58 @@ export default function BookEditor({
     element => element.id === selectedId && element.type === 'text'
   );
   const activeEditor = selectedText ? editors.get(selectedText.id) : undefined;
-  const activeBold = activeEditor?.isActive('bold') ?? false;
-  const activeItalic = activeEditor?.isActive('italic') ?? false;
-  const activeUnderline = activeEditor?.isActive('underline') ?? false;
+  const editing = !!selectedText && editingId === selectedText.id;
+  type BooleanFormat = 'bold' | 'italic' | 'underline';
+  const allMarked = (mark: BooleanFormat) => {
+    if (!activeEditor || !selectedText) return false;
+    if (editing) return activeEditor.isActive(mark) || !!selectedText.textStyle?.[mark];
+    let all = true;
+    let found = false;
+    activeEditor.state.doc.descendants(node => {
+      if (!node.isText) return;
+      found = true;
+      if (!node.marks.some(m => m.type.name === mark) && !selectedText.textStyle?.[mark]) all = false;
+    });
+    return found ? all : !!selectedText.textStyle?.[mark];
+  };
+  const activeBold = allMarked('bold');
+  const activeItalic = allMarked('italic');
+  const activeUnderline = allMarked('underline');
   const currentFont = activeEditor?.getAttributes('textStyle').fontFamily as string | undefined;
+  const formatChain = () => {
+    if (!activeEditor) return null;
+    return editing ? activeEditor.chain().focus() : activeEditor.chain().selectAll();
+  };
+  const toggleFormat = (mark: BooleanFormat) => {
+    if (!activeEditor || !selectedText) return;
+    const enabled = allMarked(mark);
+    if (!editing) {
+      // Eliminar el estilo heredado para permitir desactivar incluso títulos antiguos.
+      const style = selectedText.textStyle;
+      if (style) updateElement(selectedText.id, { textStyle: { ...style, [mark]: false } });
+      const chain = formatChain();
+      if (enabled) chain?.unsetMark(mark).run();
+      else chain?.setMark(mark).run();
+    } else {
+      formatChain()?.toggleMark(mark).run();
+    }
+  };
+  const applyColor = (color: string) => {
+    if (!activeEditor || !selectedText || !/^#[0-9a-f]{6}$/i.test(color)) return;
+    color = color.toLowerCase();
+    if (!formatChain()?.setColor(color).run()) return;
+    setColorDraft(color);
+    const uid = ownerRef.current;
+    if (!uid) return;
+    const generation = colorGeneration.current;
+    setColorError('');
+    colorQueue.current = colorQueue.current.catch(() => undefined).then(async () => {
+      const colors = await rememberColor(color, uid);
+      if (generation === colorGeneration.current) setRecentColors(colors);
+    }).catch(() => {
+      if (generation === colorGeneration.current) setColorError('No se pudo guardar el color reciente. Vuelve a aplicarlo.');
+    });
+  };
 
   const canMoveBackward = selectedIndex > 0;
 
@@ -1044,8 +1209,8 @@ export default function BookEditor({
               disabled={!activeEditor}
               onChange={event => {
                 if (!activeEditor) return;
-                if (event.target.value) activeEditor.chain().focus().setFontFamily(event.target.value).run();
-                else activeEditor.chain().focus().unsetFontFamily().run();
+                if (event.target.value) formatChain()?.setFontFamily(event.target.value).run();
+                else formatChain()?.unsetFontFamily().run();
               }}
             >
               <option value="">Fuente original</option>
@@ -1063,12 +1228,12 @@ export default function BookEditor({
               value={activeEditor?.getAttributes('textStyle').fontSize ?? ''}
               onChange={event => {
                 if (!activeEditor) return;
-                activeEditor.chain().focus().setMark('textStyle', {
+                formatChain()?.setMark('textStyle', {
                   fontSize: event.target.value || null
                 }).run();
               }}>
               <option value="">Original ({selectedText.textStyle?.fontSize ?? 16} px)</option>
-              {[10,12,14,16,18,20,22,24,28,32,36,40,48,56,64,72].map(size => (
+              {Array.from({ length: 63 }, (_, index) => index + 10).map(size => (
                 <option key={size} value={`${size}px`}>{size} px</option>
               ))}
             </select>
@@ -1078,30 +1243,41 @@ export default function BookEditor({
               aria-pressed={activeBold} className={activeBold ? 'is-active' : ''}
               disabled={!activeEditor}
               onMouseDown={event => event.preventDefault()}
-              onClick={() => activeEditor?.chain().focus().toggleBold().run()}>
+              onClick={() => toggleFormat('bold')}>
               <strong>B</strong>
             </button>
             <button type="button" title="Cursiva" aria-label="Cursiva"
               aria-pressed={activeItalic} className={activeItalic ? 'is-active' : ''}
               disabled={!activeEditor}
               onMouseDown={event => event.preventDefault()}
-              onClick={() => activeEditor?.chain().focus().toggleItalic().run()}>
+              onClick={() => toggleFormat('italic')}>
               <em>I</em>
             </button>
             <button type="button" title="Subrayado" aria-label="Subrayado"
               aria-pressed={activeUnderline} className={activeUnderline ? 'is-active' : ''}
               disabled={!activeEditor}
               onMouseDown={event => event.preventDefault()}
-              onClick={() => activeEditor?.chain().focus().toggleUnderline().run()}>
+              onClick={() => toggleFormat('underline')}>
               <u>U</u>
             </button>
           </div>
           <label className="kuro-format-color">
             <span>Color</span>
-            <input type="color" defaultValue="#e87ab1" disabled={!activeEditor}
-              onChange={event => activeEditor?.chain().focus().setColor(event.target.value).run()} />
+            <input type="color" value={colorDraft} disabled={!activeEditor}
+              onChange={event => setColorDraft(event.target.value)} />
+            <button type="button" disabled={!activeEditor} onMouseDown={event => event.preventDefault()}
+              onClick={() => applyColor(colorDraft)} style={{ cursor: 'pointer' }}>Aplicar</button>
           </label>
-          <span className="kuro-format-help">Selecciona palabras o activa un formato antes de escribir</span>
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6, flexBasis: '100%' }}>
+            <span>Colores recientes:</span>
+            {!recentColors.length && <span className="kuro-format-help">Aún no hay colores guardados</span>}
+            {recentColors.map(color => <button key={color} type="button" title={color} aria-label={`Aplicar color ${color}`}
+              disabled={!activeEditor} onMouseDown={event => event.preventDefault()} onClick={() => applyColor(color)}
+              style={{ background: color, width: 27, height: 27, borderRadius: '50%', border: '1px solid #d9b6ca', cursor: 'pointer', padding: 0 }} />)}
+            {colorError && <span role="alert">{colorError}</span>}
+          </div>
+          <span className="kuro-format-help">{editing ? 'Editando texto: selecciona palabras para cambiar su formato.' : 'Cuadro seleccionado: formato completo. Doble clic o doble toque para escribir.'}</span>
+          <button type="button" onClick={() => setEditingId(editing ? null : selectedText.id)}>{editing ? 'Terminar edición' : 'Editar texto'}</button>
         </div>
       )}
 
@@ -1286,7 +1462,8 @@ export default function BookEditor({
               if (
                 event.target === event.currentTarget
               ) {
-                setSelectedId(null);
+                setEditingId(null);
+    setSelectedId(null);
               }
             }}
           >
@@ -1315,14 +1492,34 @@ export default function BookEditor({
                     }%`,
                     zIndex: index + 1,
                     minHeight: 0,
-                    ...(element.type === 'image' ? { touchAction: 'none', cursor: 'grab', minWidth: 0 } : {})
+                    minWidth: 0,
+                    ...(editingId !== element.id ? { touchAction: 'none', cursor: 'grab', userSelect: 'none' } : {}),
+                    ...(element.type === 'image' ? { minWidth: 0 } : {})
                   }}
                   onPointerDown={event => {
                     if (!bookLoaded) return;
-                    if (element.type === 'image') {
-                      startInteraction(event, element, 'move');
-                    } else {
+                    if (editingId === element.id && element.type === 'text') {
+                      event.stopPropagation();
+                      return;
+                    }
+                    startInteraction(event, element, 'move');
+                  }}
+                  onDoubleClick={event => {
+                    if (element.type !== 'text') return;
+                    event.stopPropagation();
+                    setSelectedId(element.id);
+                    setEditingId(element.id);
+                  }}
+                  onPointerUp={event => {
+                    if (event.pointerType !== 'touch' || element.type !== 'text' || editingId === element.id) return;
+                    const previous = lastTap.current;
+                    const now = Date.now();
+                    if (previous?.id === element.id && now - previous.time < 350 && Math.hypot(event.clientX - previous.x, event.clientY - previous.y) < 20) {
+                      lastTap.current = null;
                       setSelectedId(element.id);
+                      setEditingId(element.id);
+                    } else {
+                      lastTap.current = { id: element.id, time: now, x: event.clientX, y: event.clientY };
                     }
                   }}
                 >
@@ -1332,8 +1529,9 @@ export default function BookEditor({
                       pageHeight={pageHeight}
                       pageRef={pageRef}
                       onChange={html => updateElement(element.id, { content: html })}
-                      onHeightChange={height => updateElement(element.id, { height })}
+                      onSizeChange={(width, height) => updateElement(element.id, { width, height })}
                       onSelect={() => setSelectedId(element.id)}
+                      editable={editingId === element.id}
                       onEditorReady={registerEditor}
                       onEditorStateChange={refreshToolbar}
                     />
@@ -1352,18 +1550,6 @@ export default function BookEditor({
 
                   {selectedId === element.id && (
                     <>
-                        <div
-                          className="kuro-element-handle kuro-touch-move-handle"
-                          role="button"
-                          tabIndex={0}
-                          aria-label="Mantener pulsado y mover elemento"
-                          title="Mover elemento"
-                          style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none', pointerEvents: 'auto', zIndex: 30 }}
-                          onPointerDown={event => startInteraction(event, element, 'move')}
-                          onClick={event => { event.preventDefault(); event.stopPropagation(); }}
-                        >
-                          Mover
-                        </div>
                         <div
                           className="kuro-resize-handle kuro-touch-resize-handle"
                           role="button"
