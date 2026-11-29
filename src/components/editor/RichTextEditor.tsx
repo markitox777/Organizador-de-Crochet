@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import { Extension, type Editor } from '@tiptap/core';
+import { Plugin } from '@tiptap/pm/state';
 import StarterKit from '@tiptap/starter-kit';
 import Color from '@tiptap/extension-color';
 import { TextStyle } from '@tiptap/extension-text-style';
@@ -26,6 +27,29 @@ const FontSize = Extension.create({
         }
       }
     }];
+  }
+});
+
+// Mantiene marcas de escritura al continuar una palabra o abrir un párrafo.
+// No interviene en undo/redo ni en la restauración de contenido desde Supabase.
+const KeepTypingFormat = Extension.create({
+  name: 'kuroKeepTypingFormat',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      appendTransaction(transactions, oldState, newState) {
+        if (!transactions.some(tr => tr.docChanged) ||
+            transactions.some(tr => tr.getMeta('addToHistory') === false || tr.getMeta('history$') || tr.getMeta('paste') || tr.getMeta('uiEvent') === 'paste') ||
+            !oldState.selection.empty || !newState.selection.empty ||
+            newState.selection.from <= oldState.selection.from ||
+            newState.doc.content.size < oldState.doc.content.size) return null;
+        const before = oldState.storedMarks ?? oldState.selection.$from.marks();
+        const after = newState.storedMarks ?? newState.selection.$from.marks();
+        const remembered = before.filter(mark => ['textStyle', 'bold', 'italic', 'underline'].includes(mark.type.name));
+        const missing = remembered.filter(mark => !after.some(current => current.type === mark.type));
+        if (!missing.length) return null;
+        return newState.tr.setStoredMarks([...after, ...missing]);
+      }
+    })];
   }
 });
 
@@ -63,7 +87,7 @@ export default function RichTextEditor({
   onStateRef.current = onEditorStateChange;
 
   const editor = useEditor({
-    extensions: [StarterKit, TextStyle, Color, FontFamily, FontSize],
+    extensions: [StarterKit, TextStyle, Color, FontFamily, FontSize, KeepTypingFormat],
     content: prepareContent(content),
     editable,
     onUpdate: ({ editor }) => {
@@ -88,8 +112,8 @@ export default function RichTextEditor({
   }, [editor, elementId, onEditorReady]);
 
   useEffect(() => {
-    if (!editor || editor.isEditable === editable) return;
-    editor.setEditable(editable, false);
+    if (!editor) return;
+    if (editor.isEditable !== editable) editor.setEditable(editable, false);
     if (editable) editor.commands.focus('end');
     else editor.commands.blur();
     onStateRef.current();

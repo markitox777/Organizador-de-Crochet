@@ -46,7 +46,8 @@ import { getRecentColors, rememberColor } from '../../services/editorPreferences
 
 type Interaction = {
   id: string;
-  mode: 'move' | 'resize';
+  mode: 'move' | 'resize' | 'frame';
+  edge?: 'left' | 'right' | 'top' | 'bottom';
   pointerX: number;
   pointerY: number;
   startX: number;
@@ -202,6 +203,44 @@ function newPage(
 }
 
 
+// Mide el marco con el ancho propuesto sin alterar el editor activo.
+// El clon conserva las fuentes, los párrafos y el padding reales del CSS.
+function measureTextFrameHeight(frame: HTMLElement, width: number, scale: number): number {
+  if (!scale || !frame.parentElement) return 0;
+  const clone = frame.cloneNode(true) as HTMLElement;
+  clone.removeAttribute('data-kuro-text-frame');
+  clone.classList.remove('is-selected');
+  clone.setAttribute('aria-hidden', 'true');
+  clone.querySelectorAll('[role="button"], .kuro-resize-handle').forEach(node => node.remove());
+  Object.assign(clone.style, {
+    position: 'absolute', left: '0', top: '0', width: `${width * scale}px`,
+    height: 'auto', minHeight: '0', maxHeight: 'none', minWidth: '0',
+    visibility: 'hidden', pointerEvents: 'none', overflow: 'visible', zIndex: '-1'
+  });
+  clone.querySelectorAll<HTMLElement>(
+    '.kuro-text-container, .kuro-rich-text-editor, .kuro-rich-text-editor > div, .kuro-rich-text-content'
+  ).forEach(node => {
+    node.style.setProperty('height', 'auto', 'important');
+    node.style.setProperty('min-height', '0', 'important');
+    node.style.setProperty('max-height', 'none', 'important');
+    node.style.setProperty('overflow', 'visible', 'important');
+    node.style.setProperty('position', 'relative', 'important');
+    node.style.setProperty('justify-content', 'flex-start', 'important');
+  });
+  frame.parentElement.appendChild(clone);
+  try {
+    const content = clone.querySelector<HTMLElement>('.kuro-rich-text-content');
+    if (!content) return 0;
+    const rect = clone.getBoundingClientRect();
+    const textRect = content.getBoundingClientRect();
+    const needed = Math.max(rect.height, clone.scrollHeight,
+      textRect.bottom - rect.top + Math.max(0, content.scrollHeight - content.clientHeight));
+    return Math.ceil(needed / scale + 2);
+  } finally {
+    clone.remove();
+  }
+}
+
 /**
  * Mide el contenido real de Tiptap y sincroniza la altura del cuadro
  * en coordenadas de la página (600 unidades), incluso en pantallas móviles.
@@ -228,65 +267,21 @@ function AutoGrowTextBox({
   onEditorStateChange: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const sizeRef = useRef({ width: element.width, height: element.height });
+  // Crece si el texto no cabe, incluso al cambiar fuente o ancho fuera de edición.
+  // No reduce las dimensiones elegidas manualmente.
   const sizeChangeRef = useRef(onSizeChange);
-  sizeRef.current = { width: element.width, height: element.height };
   sizeChangeRef.current = onSizeChange;
-
   useEffect(() => {
-    const container = containerRef.current;
-    const content = container?.querySelector<HTMLElement>('.kuro-rich-text-content');
-    if (!container || !content) return;
-    content.style.minHeight = '0';
-
-    let frame = 0;
-    const measure = () => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const pageWidth = pageRef.current?.clientWidth ?? PAGE_WIDTH;
-        if (!pageWidth) return;
-        const scale = pageWidth / PAGE_WIDTH;
-        // Medir una copia invisible, sin modificar el contenido ni el cursor de Tiptap.
-        const probe = content.cloneNode(true) as HTMLElement;
-        probe.removeAttribute('contenteditable');
-        probe.setAttribute('aria-hidden', 'true');
-        Object.assign(probe.style, {
-          position: 'absolute', left: '0', top: '0', visibility: 'hidden',
-          pointerEvents: 'none', width: 'max-content', maxWidth: 'none',
-          minWidth: '0', height: 'auto', minHeight: '0', maxHeight: 'none',
-          overflow: 'visible', margin: '0'
-        });
-        content.parentElement!.appendChild(probe);
-        try {
-          const maxWidth = Math.max(1, PAGE_WIDTH - element.x);
-          const width = Math.min(maxWidth, Math.max(24, Math.ceil((probe.offsetWidth + 2) / scale)));
-          probe.style.width = `${width * scale}px`;
-          const height = Math.min(Math.max(1, pageHeight - element.y),
-            Math.max(12, Math.ceil((Math.max(probe.scrollHeight, probe.offsetHeight) + 2) / scale)));
-          if (Math.abs(width - sizeRef.current.width) > 1 || Math.abs(height - sizeRef.current.height) > 1) {
-            sizeRef.current = { width, height };
-            sizeChangeRef.current(width, height);
-          }
-        } finally {
-          probe.remove();
-        }
-      });
-    };
-
-    const observer = new ResizeObserver(measure);
-    observer.observe(content);
-    observer.observe(container);
-    if (pageRef.current) observer.observe(pageRef.current);
-    const mutations = new MutationObserver(measure);
-    mutations.observe(content, { childList: true, characterData: true, subtree: true, attributes: true });
-    mutations.observe(container, { attributes: true, attributeFilter: ['style'] });
-    measure();
-    return () => {
-      cancelAnimationFrame(frame);
-      observer.disconnect();
-      mutations.disconnect();
-    };
-  }, [element.id, element.x, element.y, pageHeight, pageRef]);
+    const animation = requestAnimationFrame(() => {
+      const frame = containerRef.current?.closest<HTMLElement>('.kuro-element');
+      const scale = (pageRef.current?.clientWidth ?? PAGE_WIDTH) / PAGE_WIDTH;
+      if (!frame || !scale) return;
+      const needed = measureTextFrameHeight(frame, element.width, scale);
+      const height = Math.min(pageHeight - element.y, Math.max(element.height, needed));
+      if (height > element.height + 1) sizeChangeRef.current(element.width, height);
+    });
+    return () => cancelAnimationFrame(animation);
+  }, [element.content, element.width, element.height, element.y, element.textStyle, pageHeight, pageRef, editable]);
 
   return (
     <div
@@ -461,6 +456,31 @@ export default function BookEditor({
     if (editingId !== selectedId) setEditingId(null);
   }, [editingId, selectedId]);
 
+  // Al cambiar la selección, eliminar únicamente el cuadro de texto anterior
+  // si no contiene caracteres visibles. No eliminar imágenes ni cuadros activos.
+  const previousSelectionRef = useRef<string | null>(null);
+  useEffect(() => {
+    const previousId = previousSelectionRef.current;
+    previousSelectionRef.current = selectedId;
+    if (!previousId || previousId === selectedId || !bookLoaded) return;
+
+    setPages(previous => {
+      let changed = false;
+      const next = previous.map(page => {
+        const elements = page.elements.filter(element => {
+          if (element.id !== previousId || element.type !== 'text') return true;
+          const document = new DOMParser().parseFromString(element.content, 'text/html');
+          const text = (document.body.textContent ?? '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+          return text.length > 0;
+        });
+        if (elements.length === page.elements.length) return page;
+        changed = true;
+        return { ...page, elements };
+      });
+      return changed ? next : previous;
+    });
+  }, [selectedId, bookLoaded]);
+
   // Guardar únicamente cambios reales, en orden y con el propietario capturado.
   useEffect(() => {
     const userId = ownerRef.current;
@@ -566,7 +586,7 @@ export default function BookEditor({
       y: 70,
       width: 280,
       height: 140,
-      content: preset === 'title' ? 'Escribe un título...' : preset === 'subtitle' ? 'Escribe un subtítulo...' : 'Escribe aquí...',
+      content: '',
       textStyle: {
         variant: preset,
         fontFamily: 'Arial, sans-serif',
@@ -582,6 +602,7 @@ export default function BookEditor({
     }));
 
     setSelectedId(element.id);
+    setEditingId(element.id);
   };
 
   // Ajustar también los marcos cuadrados de imágenes guardadas anteriormente.
@@ -752,6 +773,48 @@ export default function BookEditor({
         if (tr.docChanged) editor.view.dispatch(tr);
       }
 
+      let frameGeometry: { x: number; y: number; width: number; height: number } | undefined;
+      if (interaction.mode === 'frame') {
+        const { startX: sx, startY: sy, startWidth: sw, startHeight: sh } = interaction;
+        const frame = Array.from(pageRef.current?.querySelectorAll<HTMLElement>('[data-kuro-text-frame]') ?? [])
+          .find(node => node.dataset.kuroTextFrame === interaction.id);
+        if (!frame) return;
+        const right = sx + sw, bottom = sy + sh;
+        const minW = Math.min(24, sw);
+        let x = sx, y = sy, width = sw, height = sh;
+        const required = (w: number) => Math.max(20, measureTextFrameHeight(frame, w, scale));
+        if (interaction.edge === 'left' || interaction.edge === 'right') {
+          const maxW = interaction.edge === 'left' ? right : PAGE_WIDTH - sx;
+          const requested = Math.max(minW, Math.min(maxW,
+            Math.round(sw + (interaction.edge === 'left' ? -deltaX : deltaX))));
+          width = requested;
+          // Un ancho menor puede crear nuevas líneas. No permitimos que se oculten.
+          if (requested < sw && required(requested) > sh) {
+            let low = requested, high = sw;
+            if (required(high) <= sh) {
+              while (high - low > 1) {
+                const middle = Math.floor((low + high) / 2);
+                if (required(middle) <= sh) high = middle;
+                else low = middle;
+              }
+            }
+            width = high;
+          }
+          if (interaction.edge === 'left') x = right - width;
+          height = Math.min(interaction.pageHeight - sy, Math.max(sh, required(width)));
+        } else {
+          const minH = required(sw);
+          if (interaction.edge === 'top') {
+            y = Math.max(0, Math.min(bottom - Math.min(bottom, minH), Math.round(sy + deltaY)));
+            height = bottom - y;
+          } else {
+            height = Math.max(Math.min(interaction.pageHeight - sy, minH),
+              Math.min(interaction.pageHeight - sy, Math.round(sh + deltaY)));
+          }
+        }
+        frameGeometry = { x, y, width, height };
+      }
+
       setPages(previous => previous.map((page, index) => {
         if (index !== interaction.pageIndex) return page;
         let changed = false;
@@ -765,6 +828,13 @@ export default function BookEditor({
             if (x === item.x && y === item.y) return item;
             changed = true;
             return { ...item, x, y };
+          }
+          if (interaction.mode === 'frame' && item.type === 'text') {
+            if (!frameGeometry) return item;
+            const { x, y, width, height } = frameGeometry;
+            if (x === item.x && y === item.y && width === item.width && height === item.height) return item;
+            changed = true;
+            return { ...item, x, y, width, height };
           }
           let width: number;
           let height: number;
@@ -823,7 +893,8 @@ export default function BookEditor({
   const startInteraction = (
     event: ReactPointerEvent<HTMLDivElement>,
     element: BookElement,
-    mode: 'move' | 'resize'
+    mode: 'move' | 'resize' | 'frame',
+    edge?: Interaction['edge']
   ) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     event.preventDefault();
@@ -857,6 +928,7 @@ export default function BookEditor({
     }
     interactionRef.current = {
       textScale,
+      edge,
       id: element.id,
       mode,
       pointerId: event.pointerId,
@@ -1032,10 +1104,23 @@ export default function BookEditor({
   const activeBold = allMarked('bold');
   const activeItalic = allMarked('italic');
   const activeUnderline = allMarked('underline');
-  const currentFont = activeEditor?.getAttributes('textStyle').fontFamily as string | undefined;
+  const currentFont = (activeEditor?.getAttributes('textStyle').fontFamily || selectedText?.textStyle?.fontFamily) as string | undefined;
   const formatChain = () => {
     if (!activeEditor) return null;
     return editing ? activeEditor.chain().focus() : activeEditor.chain().selectAll();
+  };
+  const applyFont = (font: string) => {
+    if (!activeEditor || !selectedText) return;
+    const family = font || 'Arial, sans-serif';
+    const style = selectedText.textStyle ?? { variant: 'normal' as const, fontFamily: 'Arial, sans-serif', fontSize: 16, color: '#514750', bold: false };
+    // Con selección parcial se cambia solo el fragmento. Sin selección, el estilo
+    // queda también guardado como fuente base del cuadro (incluidos cuadros vacíos).
+    if (!editing || activeEditor.state.selection.empty) {
+      updateElement(selectedText.id, { textStyle: { ...style, fontFamily: family } });
+    }
+    const chain = formatChain();
+    if (font) chain?.setFontFamily(family).run();
+    else chain?.unsetFontFamily().run();
   };
   const toggleFormat = (mark: BooleanFormat) => {
     if (!activeEditor || !selectedText) return;
@@ -1252,8 +1337,7 @@ export default function BookEditor({
               disabled={!activeEditor}
               onChange={event => {
                 if (!activeEditor) return;
-                if (event.target.value) formatChain()?.setFontFamily(event.target.value).run();
-                else formatChain()?.unsetFontFamily().run();
+                applyFont(event.target.value);
               }}
             >
               <option value="">Fuente original</option>
@@ -1319,8 +1403,6 @@ export default function BookEditor({
               style={{ background: color, width: 27, height: 27, borderRadius: '50%', border: '1px solid #d9b6ca', cursor: 'pointer', padding: 0 }} />)}
             {colorError && <span role="alert">{colorError}</span>}
           </div>
-          <span className="kuro-format-help">{editing ? 'Editando texto: selecciona palabras para cambiar su formato.' : 'Cuadro seleccionado: formato completo. Doble clic o doble toque para escribir.'}</span>
-          <button type="button" onClick={() => setEditingId(editing ? null : selectedText.id)}>{editing ? 'Terminar edición' : 'Editar texto'}</button>
         </div>
       )}
 
@@ -1514,6 +1596,7 @@ export default function BookEditor({
               (element, index) => (
                 <div
                   key={element.id}
+                  data-kuro-text-frame={element.type === 'text' ? element.id : undefined}
                   className={
                     'kuro-element' +
                     (selectedId === element.id
@@ -1593,6 +1676,20 @@ export default function BookEditor({
 
                   {selectedId === element.id && (
                     <>
+                      {element.type === 'text' && (['left', 'right', 'top', 'bottom'] as const).map(edge => {
+                        const horizontal = edge === 'top' || edge === 'bottom';
+                        const labels = { left: 'izquierda', right: 'derecha', top: 'arriba', bottom: 'abajo' };
+                        return <div key={edge} role="button" aria-label={`Ajustar marco hacia ${labels[edge]}`}
+                          title={`Ajustar marco hacia ${labels[edge]} sin cambiar la letra`}
+                          style={{ position: 'absolute', zIndex: 31, touchAction: 'none', userSelect: 'none',
+                            pointerEvents: 'auto', background: '#fff', border: '1px solid #d987b0', borderRadius: 8,
+                            boxSizing: 'border-box', width: horizontal ? 24 : 10, height: horizontal ? 10 : 24,
+                            left: edge === 'left' ? 0 : edge === 'right' ? '100%' : '50%',
+                            top: edge === 'top' ? 0 : edge === 'bottom' ? '100%' : '50%',
+                            transform: 'translate(-50%, -50%)', cursor: horizontal ? 'ns-resize' : 'ew-resize' }}
+                          onPointerDown={event => startInteraction(event, element, 'frame', edge)}
+                          onClick={event => { event.preventDefault(); event.stopPropagation(); }} />;
+                      })}
                         <div
                           className="kuro-resize-handle kuro-touch-resize-handle"
                           role="button"
