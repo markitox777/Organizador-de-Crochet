@@ -1,3 +1,5 @@
+import { supabase } from '../lib/supabase';
+
 /**
  * Kurotex — almacenamiento de pedidos (Etapa 2: vinculación directa de mini libros).
  * Los pedidos se guardan de forma independiente de los proyectos y mini libros.
@@ -131,4 +133,66 @@ export function createOrder(input: OrderInput): CrochetOrder {
     createdAt: now,
     updatedAt: now,
   };
+}
+
+// Acceso privado. IndexedDB se conserva, sin importación automática.
+const TABLE = 'kurotex_orders';
+const COLUMNS = 'id,title,project_id,book_id,data,created_at,updated_at';
+const STATUSES: readonly OrderStatus[] = ['pendiente','en_proceso','listo','entregado','cancelado'];
+type Row = { id: string; title: string; project_id: string | null; book_id: string | null; data: unknown; created_at: string; updated_at: string };
+async function checkOwner(ownerId: string) {
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !ownerId || data.user?.id !== ownerId) throw new Error('La sesión cambió. Vuelve a abrir Mis pedidos.');
+}
+function payloadOf(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Formato de pedido inválido.');
+  return value as Record<string, unknown>;
+}
+const str = (v: unknown) => typeof v === 'string' ? v : '';
+const money = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0;
+function fromRow(row: Row): CrochetOrder {
+  const d = payloadOf(row.data);
+  return { id: row.id, title: row.title, projectId: row.project_id, bookId: row.book_id,
+    clientName: str(d.clientName), description: str(d.description), deliveryDate: str(d.deliveryDate),
+    price: money(d.price), amountPaid: money(d.amountPaid), notes: str(d.notes),
+    status: STATUSES.includes(d.status as OrderStatus) ? d.status as OrderStatus : 'pendiente',
+    createdAt: row.created_at, updatedAt: row.updated_at };
+}
+export async function getCloudOrders(ownerId: string): Promise<CrochetOrder[]> {
+  await checkOwner(ownerId);
+  const { data, error } = await supabase.from(TABLE).select(COLUMNS).eq('user_id', ownerId).order('updated_at', { ascending: false });
+  if (error) throw error;
+  await checkOwner(ownerId);
+  return ((data ?? []) as Row[]).map(fromRow);
+}
+export async function saveCloudOrder(order: CrochetOrder, ownerId: string, isUpdate = false): Promise<CrochetOrder> {
+  await checkOwner(ownerId);
+  if (!order.title.trim() || !order.clientName.trim() || !STATUSES.includes(order.status) ||
+      !Number.isSafeInteger(order.price) || !Number.isSafeInteger(order.amountPaid) ||
+      order.price < 0 || order.amountPaid < 0 || order.amountPaid > order.price) throw new Error('Revisa los datos y montos del pedido.');
+  const projectId = order.projectId || null, bookId = order.bookId || null;
+  // Las FK compuestas verifican que las referencias pertenezcan al mismo propietario.
+  const { data, error } = await supabase.from(TABLE).select(COLUMNS).eq('user_id', ownerId).eq('id', order.id).maybeSingle();
+  if (error) throw error;
+  const previous = data as Row | null;
+  if (isUpdate && (!previous || previous.updated_at !== order.updatedAt)) throw new Error('El pedido cambió o fue eliminado. Recarga la lista antes de editar.');
+  if (!isUpdate && previous) throw new Error('Ya existe un pedido con este identificador.');
+  const next = { title: order.title.trim(), project_id: projectId, book_id: bookId,
+    data: { ...(previous ? payloadOf(previous.data) : {}), clientName: order.clientName.trim(), description: order.description,
+      deliveryDate: order.deliveryDate, price: order.price, amountPaid: order.amountPaid, status: order.status, notes: order.notes },
+    updated_at: new Date(Math.max(Date.now(), previous ? Date.parse(previous.updated_at) + 1 : 0)).toISOString() };
+  await checkOwner(ownerId);
+  const result = previous
+    ? await supabase.from(TABLE).update(next).eq('user_id', ownerId).eq('id', order.id).eq('updated_at', previous.updated_at).select(COLUMNS).maybeSingle()
+    : await supabase.from(TABLE).insert({ ...next, id: order.id, user_id: ownerId, created_at: order.createdAt }).select(COLUMNS).single();
+  if (result.error) throw result.error;
+  if (!result.data) throw new Error('El pedido cambió durante el guardado. Recarga la lista.');
+  await checkOwner(ownerId);
+  return fromRow(result.data as Row);
+}
+export async function deleteCloudOrder(id: string, ownerId: string): Promise<void> {
+  await checkOwner(ownerId);
+  const { data, error } = await supabase.from(TABLE).delete().eq('user_id', ownerId).eq('id', id).select('id').maybeSingle();
+  if (error) throw error;
+  if (!data) throw new Error('El pedido ya no existe.');
 }

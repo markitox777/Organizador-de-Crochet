@@ -1,4 +1,3 @@
-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Editor } from '@tiptap/core';
 import { supabase } from '../../lib/supabase';
@@ -363,6 +362,7 @@ export default function BookEditor({
     useState<SaveStatus>('loading');
 
   const pageRef = useRef<HTMLDivElement>(null);
+  const editorRootRef = useRef<HTMLElement>(null);
 
   const interactionRef = useRef<Interaction | null>(
     null
@@ -983,6 +983,39 @@ export default function BookEditor({
   );
   const activeEditor = selectedText ? editors.get(selectedText.id) : undefined;
   const editing = !!selectedText && editingId === selectedText.id;
+  // El historial de StarterKit pertenece a cada cuadro de texto.
+  useEffect(() => {
+    if (!bookLoaded || !activeEditor || activeEditor.isDestroyed) return;
+    const root = editorRootRef.current;
+    if (!root) return;
+    let inside = true;
+    const trackPointer = (event: PointerEvent) => {
+      inside = event.target instanceof Node && root.contains(event.target);
+    };
+    const handleHistory = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)) return;
+      const key = event.key.toLowerCase();
+      if (key !== 'z' && key !== 'y') return;
+      const target = event.target;
+      if (target instanceof HTMLElement) {
+        if (target.closest('input, textarea, select')) return;
+        if (target.isContentEditable && !activeEditor.view.dom.contains(target)) return;
+        if (!root.contains(target) && (target !== document.body || !inside)) return;
+      } else if (!inside) return;
+      if (activeEditor.isDestroyed || interactionRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (key === 'y' || event.shiftKey) activeEditor.commands.redo();
+      else activeEditor.commands.undo();
+    };
+    window.addEventListener('pointerdown', trackPointer, true);
+    window.addEventListener('keydown', handleHistory, true);
+    return () => {
+      window.removeEventListener('pointerdown', trackPointer, true);
+      window.removeEventListener('keydown', handleHistory, true);
+    };
+  }, [activeEditor, bookLoaded]);
+
   type BooleanFormat = 'bold' | 'italic' | 'underline';
   const allMarked = (mark: BooleanFormat) => {
     if (!activeEditor || !selectedText) return false;
@@ -1043,7 +1076,7 @@ export default function BookEditor({
       currentPage.elements.length - 1;
 
   return (
-    <section className="kuro-editor">
+    <section className="kuro-editor" ref={editorRootRef}>
       <div className="kuro-editor-top">
         <div className="kuro-editor-heading">
           <BookOpen size={22} />
@@ -1202,6 +1235,16 @@ export default function BookEditor({
       {selectedText && (
         <div className="kuro-top-text-format" role="toolbar" aria-label="Formato de texto">
           <span className="kuro-format-caption">Formato de texto</span>
+          <div className="kuro-format-actions">
+            <button type="button" title="Deshacer texto (Ctrl + Z)" aria-label="Deshacer texto"
+              disabled={!activeEditor || !activeEditor.can().undo()}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => activeEditor?.commands.undo()}>↶</button>
+            <button type="button" title="Rehacer texto (Ctrl + Y)" aria-label="Rehacer texto"
+              disabled={!activeEditor || !activeEditor.can().redo()}
+              onMouseDown={event => event.preventDefault()}
+              onClick={() => activeEditor?.commands.redo()}>↷</button>
+          </div>
           <label className="kuro-format-font">
             <span>Fuente</span>
             <select
