@@ -5,11 +5,11 @@ import {
   Pencil, Plus, Search, Trash2, X
 } from 'lucide-react';
 import {
-  createOrder, deleteOrder, getOrders, getPaymentStatus, saveOrder,
+  createOrder, deleteCloudOrder, getCloudOrders, getPaymentStatus, saveCloudOrder,
   type CrochetOrder, type OrderInput, type OrderStatus
 } from '../services/orderService';
-import { getProjects, type CrochetProject } from '../services/projectService';
-import { getMiniBooks, type MiniBook } from '../services/bookLibraryService';
+import { getCloudProjects, type CrochetProject } from '../services/projectService';
+import { getCloudBookChoices, requireAccount, type BookChoice } from '../services/cloudBookChoices';
 import '../styles/orders.css';
 
 type Filter = OrderStatus | 'todos';
@@ -79,7 +79,8 @@ type OrdersProps = {
 export default function Orders({ onOpenProject }: OrdersProps) {
   const [orders, setOrders] = useState<CrochetOrder[]>([]);
   const [projects, setProjects] = useState<CrochetProject[]>([]);
-  const [miniBooks, setMiniBooks] = useState<MiniBook[]>([]);
+  const [miniBooks, setMiniBooks] = useState<BookChoice[]>([]);
+  const [ownerId, setOwnerId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
@@ -94,15 +95,16 @@ export default function Orders({ onOpenProject }: OrdersProps) {
 
   useEffect(() => {
     let active = true;
-    Promise.all([getOrders(), getProjects(), getMiniBooks()])
-      .then(([savedOrders, savedProjects, savedBooks]) => {
+    requireAccount().then(async owner => {
+      const [savedOrders, savedProjects, savedBooks] = await Promise.all([getCloudOrders(owner), getCloudProjects(owner), getCloudBookChoices(owner)]);
         if (!active) return;
+        setOwnerId(owner);
         setOrders(savedOrders);
         setProjects(savedProjects);
         setMiniBooks(savedBooks);
       })
       .catch(() => {
-        if (active) setError('No se pudieron cargar los pedidos. Comprueba el almacenamiento del navegador.');
+        if (active) setError('No se pudieron cargar los pedidos. Revisa la conexión y vuelve a abrir esta sección.');
       })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
@@ -185,7 +187,7 @@ export default function Orders({ onOpenProject }: OrdersProps) {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (saving || !draft.title.trim() || !draft.clientName.trim()) return;
+    if (!ownerId || saving || !draft.title.trim() || !draft.clientName.trim()) return;
     if (!Number.isFinite(draft.price) || !Number.isFinite(draft.amountPaid) || draft.price < 0 || draft.amountPaid < 0 || draft.amountPaid > draft.price) {
       setError('Revisa el precio y el abono: no pueden ser negativos y el abono no puede superar el precio.');
       return;
@@ -200,25 +202,26 @@ export default function Orders({ onOpenProject }: OrdersProps) {
       clientName: draft.clientName.trim(),
       price: Math.round(draft.price),
       amountPaid: Math.round(draft.amountPaid),
-      updatedAt: new Date().toISOString()
+      updatedAt: previous.updatedAt
     } : createOrder(draft);
     try {
-      await saveOrder(item);
-      setOrders(items => [item, ...items.filter(order => order.id !== item.id)]);
+      const saved = await saveCloudOrder(item, ownerId, !!editingId);
+      setOrders(items => [saved, ...items.filter(order => order.id !== saved.id)]);
       setFormOpen(false);
       setEditingId(null);
-    } catch {
-      setError('No se pudo guardar el pedido. Inténtalo nuevamente.');
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'No se pudo guardar el pedido. Inténtalo nuevamente.');
     } finally {
       setSaving(false);
     }
   }
 
   async function remove(order: CrochetOrder) {
+    if (!ownerId) return;
     if (!window.confirm(`¿Eliminar el pedido «${order.title}»? Esta acción no se puede deshacer.`)) return;
     setError('');
     try {
-      await deleteOrder(order.id);
+      await deleteCloudOrder(order.id, ownerId);
       setOrders(items => items.filter(item => item.id !== order.id));
     } catch {
       setError('No se pudo eliminar el pedido.');
@@ -233,7 +236,7 @@ export default function Orders({ onOpenProject }: OrdersProps) {
           <h2>🎀 Mis pedidos</h2>
           <p>Organiza tus encargos, pagos y fechas de entrega.</p>
         </div>
-        <button type="button" className="kuro-orders-primary" onClick={openNew}>
+        <button type="button" className="kuro-orders-primary" onClick={openNew} disabled={!ownerId}>
           <Plus size={18} /> Nuevo pedido
         </button>
       </header>
@@ -310,7 +313,7 @@ export default function Orders({ onOpenProject }: OrdersProps) {
               <ClipboardList size={36} strokeWidth={1.5} />
               <h3>{orders.length ? 'No encontramos pedidos' : 'Aquí comienzan tus encargos ♡'}</h3>
               <p>{orders.length ? 'Prueba otro filtro o selecciona otro día.' : 'Crea tu primer pedido para llevar tus entregas y pagos.'}</p>
-              {orders.length === 0 && <button type="button" className="kuro-orders-primary" onClick={openNew}><Plus size={16} /> Crear pedido</button>}
+              {orders.length === 0 && <button type="button" className="kuro-orders-primary" onClick={openNew} disabled={!ownerId}><Plus size={16} /> Crear pedido</button>}
             </div>
           ) : (
             <div className="kuro-orders-cards">
@@ -357,6 +360,7 @@ export default function Orders({ onOpenProject }: OrdersProps) {
             <button type="button" aria-label="Cerrar" onClick={() => setFormOpen(false)} disabled={saving}><X size={20} /></button>
           </div>
           <form onSubmit={event => void submit(event)}>
+              {error && <p className="kuro-orders-error" role="alert">{error}</p>}
             <label>Nombre del encargo *
               <input required maxLength={100} value={draft.title} onChange={event => setDraft(value => ({ ...value, title: event.target.value }))} placeholder="Ej. Osito amigurumi" autoFocus />
             </label>
@@ -385,11 +389,16 @@ export default function Orders({ onOpenProject }: OrdersProps) {
               </label>
             </div>
             <label>Proyecto asociado (opcional)
-              <select value={draft.projectId ?? ''} onChange={event => setDraft(value => ({ ...value, projectId: event.target.value || null }))}>
+              <select value={draft.projectId ?? ''} onChange={event => {
+                const projectId = event.target.value || null;
+                const project = projects.find(item => item.id === projectId);
+                setDraft(value => ({ ...value, projectId, ...(project ? { price: project.price ?? 0 } : {}) }));
+              }}>
                 <option value="">Sin proyecto asociado</option>
                 {draft.projectId && !projectNames.has(draft.projectId) && <option value={draft.projectId}>Proyecto no disponible</option>}
-                {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+                {projects.map(project => <option key={project.id} value={project.id}>{project.name} — {formatMoney(project.price ?? 0)}</option>)}
               </select>
+              <small>Al seleccionar un proyecto se copia su precio. Puedes modificarlo.</small>
             </label>
             <div className="kuro-orders-book-picker">
               <label htmlFor="kuro-orders-book-select">Mini libro asociado (opcional)</label>
@@ -416,7 +425,7 @@ export default function Orders({ onOpenProject }: OrdersProps) {
             </label>
             <div className="kuro-orders-form-actions">
               <button type="button" className="kuro-orders-secondary" onClick={() => setFormOpen(false)} disabled={saving}>Cancelar</button>
-              <button type="submit" className="kuro-orders-primary" disabled={saving || !draft.title.trim() || !draft.clientName.trim()}><Check size={17} /> {saving ? 'Guardando...' : 'Guardar pedido'}</button>
+              <button type="submit" className="kuro-orders-primary" disabled={!ownerId || saving || !draft.title.trim() || !draft.clientName.trim()}><Check size={17} /> {saving ? 'Guardando...' : 'Guardar pedido'}</button>
             </div>
           </form>
         </div>

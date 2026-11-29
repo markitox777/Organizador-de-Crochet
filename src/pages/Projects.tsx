@@ -1,18 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Check, ClipboardList, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import {
-  deleteProject, getProjects, saveProject,
+  deleteCloudProject, getCloudProjects, saveCloudProject,
   type CrochetProject, type ProjectStatus
 } from '../services/projectService';
-import { getMiniBooks, type MiniBook } from '../services/bookLibraryService';
+import { getCloudBookChoices, requireAccount, type BookChoice } from '../services/cloudBookChoices';
 import '../styles/projects.css';
+import BulletTextarea from '../components/editor/BulletTextarea';
 
 type ProjectDraft = Pick<CrochetProject,
-  'name' | 'description' | 'status' | 'progress' | 'materials' | 'notes' | 'bookId'>;
+  'name' | 'description' | 'status' | 'progress' | 'materials' | 'notes' | 'bookId'> & { price: number };
 
 const INITIAL_DRAFT: ProjectDraft = {
-  name: '', description: '', status: 'pendiente', progress: 0, materials: '', notes: '', bookId: null
+  name: '', description: '', status: 'pendiente', progress: 0, materials: '', notes: '', bookId: null, price: 0
 };
+const formatMoney = (value: number) => new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 }).format(value);
 const STATUS: Record<ProjectStatus, string> = {
   pendiente: 'Pendiente', en_proceso: 'En proceso', pausado: 'Pausado', terminado: 'Terminado'
 };
@@ -23,9 +25,10 @@ type ProjectsProps = {
 };
 
 export default function Projects({ onOpenBook, requestedProjectId = null }: ProjectsProps) {
+  const [ownerId, setOwnerId] = useState<string | null>(null);
   const [projects, setProjects] = useState<CrochetProject[]>([]);
-  const [miniBooks, setMiniBooks] = useState<MiniBook[]>([]);
-  const [bookSearch, setBookSearch] = useState('');
+  const [miniBooks, setMiniBooks] = useState<BookChoice[]>([]);
+  const [booksLoading, setBooksLoading] = useState(true);
   const [booksError, setBooksError] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -39,18 +42,21 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
 
   useEffect(() => {
     let active = true;
-    getProjects()
-      .then(items => { if (active) setProjects(items); })
-      .catch(() => { if (active) setError('No pudimos cargar tus proyectos. Comprueba el almacenamiento del navegador.'); })
+    requireAccount().then(async owner => {
+      const items = await getCloudProjects(owner);
+      if (active) { setOwnerId(owner); setProjects(items); }
+    })
+      .catch(() => { if (active) setError('No pudimos cargar tus proyectos. Comprueba tu conexión y vuelve a abrir esta sección.'); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, []);
 
   useEffect(() => {
     let active = true;
-    getMiniBooks()
+    requireAccount().then(getCloudBookChoices)
       .then(books => { if (active) setMiniBooks(books); })
-      .catch(() => { if (active) setBooksError('No pudimos cargar los mini libros de la biblioteca.'); });
+      .catch(error => { console.error(error); if (active) setBooksError('No pudimos cargar los mini libros de Supabase.'); })
+      .finally(() => { if (active) setBooksLoading(false); });
     return () => { active = false; };
   }, []);
 
@@ -72,9 +78,6 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
   }, [requestedProjectId, loading, projects]);
 
   const bookTitles = useMemo(() => new Map(miniBooks.map(book => [book.id, book.title])), [miniBooks]);
-  const matchingBooks = useMemo(() => miniBooks.filter(book =>
-    book.title.toLocaleLowerCase('es-CL').includes(bookSearch.trim().toLocaleLowerCase('es-CL'))
-  ), [miniBooks, bookSearch]);
 
   const filteredProjects = useMemo(() => projects.filter(project =>
     (filter === 'todos' || project.status === filter) &&
@@ -91,7 +94,6 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
 
   function openNew() {
     setDraft({ ...INITIAL_DRAFT });
-    setBookSearch('');
     setEditingId(null);
     setError('');
     setFormOpen(true);
@@ -99,8 +101,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
 
   function openEdit(project: CrochetProject) {
     const { name, description, status, progress, materials, notes, bookId } = project;
-    setDraft({ name, description, status, progress, materials, notes, bookId: bookId ?? null });
-    setBookSearch('');
+    setDraft({ name, description, status, progress, materials, notes, bookId: bookId ?? null, price: project.price ?? 0 });
     setEditingId(project.id);
     setError('');
     setFormOpen(true);
@@ -108,7 +109,11 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!draft.name.trim() || saving) return;
+    if (!ownerId || !draft.name.trim() || saving) return;
+    if (!Number.isSafeInteger(draft.price) || draft.price < 0) {
+      setError('Ingresa un precio válido en pesos chilenos.');
+      return;
+    }
     setSaving(true);
     setError('');
     const previous = editingId ? projects.find(p => p.id === editingId) : undefined;
@@ -119,25 +124,26 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
       progress: draft.status === 'terminado' ? 100 : Math.max(0, Math.min(100, draft.progress)),
       id: previous?.id ?? crypto.randomUUID(),
       createdAt: previous?.createdAt ?? now,
-      updatedAt: now
+      updatedAt: previous?.updatedAt ?? now
     };
     try {
-      await saveProject(item);
-      setProjects(items => [item, ...items.filter(p => p.id !== item.id)]);
+      const saved = await saveCloudProject(item, ownerId, !!editingId);
+      setProjects(items => [saved, ...items.filter(p => p.id !== saved.id)]);
       setFormOpen(false);
       setEditingId(null);
-    } catch {
-      setError('No se pudo guardar el proyecto. Inténtalo nuevamente.');
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'No se pudo guardar el proyecto. Inténtalo nuevamente.');
     } finally {
       setSaving(false);
     }
   }
 
   async function remove(project: CrochetProject) {
+    if (!ownerId) return;
     if (!window.confirm(`¿Eliminar el proyecto «${project.name}»? Esta acción no se puede deshacer.`)) return;
     setError('');
     try {
-      await deleteProject(project.id);
+      await deleteCloudProject(project.id, ownerId);
       setProjects(items => items.filter(item => item.id !== project.id));
     } catch {
       setError('No se pudo eliminar el proyecto.');
@@ -152,7 +158,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
           <h2>🧶 Mis proyectos</h2>
           <p>Organiza tus tejidos y acompaña cada avance.</p>
         </div>
-        <button type="button" className="kuro-projects-primary" onClick={openNew}>
+        <button type="button" className="kuro-projects-primary" onClick={openNew} disabled={!ownerId}>
           <Plus size={18} /> Nuevo proyecto
         </button>
       </header>
@@ -188,7 +194,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
           <ClipboardList size={38} strokeWidth={1.4} />
           <h3>{projects.length ? 'No encontramos proyectos' : 'Aquí comenzarán tus tejidos ♡'}</h3>
           <p>{projects.length ? 'Prueba otra búsqueda o filtro.' : 'Crea tu primer proyecto para llevar su progreso y tus notas.'}</p>
-          {projects.length === 0 && <button type="button" className="kuro-projects-primary" onClick={openNew}><Plus size={17} /> Crear proyecto</button>}
+          {projects.length === 0 && <button type="button" className="kuro-projects-primary" onClick={openNew} disabled={!ownerId}><Plus size={17} /> Crear proyecto</button>}
         </div>
       ) : (
         <div className="kuro-projects-grid">
@@ -209,6 +215,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
                 <span className="kuro-projects-heart" aria-hidden="true">♡</span>
               </div>
               <h3>{project.name}</h3>
+              <p className="kuro-projects-details"><strong>Precio:</strong> {formatMoney(project.price ?? 0)}</p>
               {project.description && <p className="kuro-projects-description">{project.description}</p>}
               {project.bookId && (
                 <p className="kuro-projects-details">
@@ -220,7 +227,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
               <div className="kuro-projects-progressbar" role="progressbar" aria-label={`Progreso de ${project.name}`} aria-valuenow={project.progress} aria-valuemin={0} aria-valuemax={100}>
                 <span style={{ width: `${project.progress}%` }} />
               </div>
-              {project.materials && <p className="kuro-projects-details"><strong>Materiales:</strong> {project.materials}</p>}
+              {project.materials && <p className="kuro-projects-details"><strong>Materiales:</strong> <span style={{ whiteSpace: 'pre-wrap' }}>{project.materials}</span></p>}
               {project.notes && <p className="kuro-projects-details"><strong>Notas:</strong> {project.notes}</p>}
               <div className="kuro-projects-actions">
                 {project.bookId && bookTitles.has(project.bookId) && onOpenBook && (
@@ -247,36 +254,30 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
               <label>Nombre del proyecto *
                 <input required maxLength={100} value={draft.name} onChange={e => setDraft(d => ({...d, name: e.target.value}))} placeholder="Ej. Conejito de crochet" autoFocus />
               </label>
+              <label>Precio del proyecto (CLP)
+                <input type="number" min={0} max={Number.MAX_SAFE_INTEGER} step={1} value={draft.price} onChange={e => setDraft(d => ({ ...d, price: Number(e.target.value) }))} />
+              </label>
               <label>Descripción
                 <textarea rows={2} value={draft.description} onChange={e => setDraft(d => ({...d, description: e.target.value}))} placeholder="¿Qué vas a tejer?" />
               </label>
-              <label>Buscar mini libro por nombre (opcional)
-                <input
-                  type="search"
-                  value={bookSearch}
-                  onChange={e => setBookSearch(e.target.value)}
-                  placeholder="Ej. Conejo blanco"
-                />
-              </label>
               <label>Mini libro de mi biblioteca (opcional)
-                <select value={draft.bookId ?? ''} onChange={e => setDraft(d => ({ ...d, bookId: e.target.value || null }))}>
+                <select disabled={booksLoading || !!booksError} value={draft.bookId ?? ''} onChange={e => setDraft(d => ({ ...d, bookId: e.target.value || null }))}>
                   <option value="">Sin mini libro asociado</option>
                   {draft.bookId && !bookTitles.has(draft.bookId) && (
                     <option value={draft.bookId}>Mini libro no disponible (mantener asociación)</option>
                   )}
-                  {draft.bookId && bookTitles.has(draft.bookId) && !matchingBooks.some(book => book.id === draft.bookId) && (
-                    <option value={draft.bookId}>{bookTitles.get(draft.bookId)} (seleccionado)</option>
-                  )}
-                  {miniBooks.length === 0 ? (
+                  {booksLoading ? (
+                    <option disabled value="__loading">Cargando biblioteca...</option>
+                  ) : booksError ? (
+                    <option disabled value="__error">Biblioteca no disponible</option>
+                  ) : miniBooks.length === 0 ? (
                     <option disabled value="__empty">No hay mini libros existentes</option>
-                  ) : matchingBooks.length === 0 ? (
-                    <option disabled value="__nomatch">No se encontraron mini libros con ese nombre</option>
-                  ) : matchingBooks.map(book => (
+                  ) : miniBooks.map(book => (
                     <option value={book.id} key={book.id}>{book.title}</option>
                   ))}
                 </select>
               </label>
-              {miniBooks.length === 0 && !booksError && (
+              {miniBooks.length === 0 && !booksError && !booksLoading && (
                 <p className="kuro-projects-details" role="status">No hay mini libros existentes</p>
               )}
               {booksError && <p className="kuro-projects-error" role="alert">{booksError}</p>}
@@ -294,14 +295,14 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
                 </label>
               </div>
               <label>Materiales
-                <textarea rows={2} value={draft.materials} onChange={e => setDraft(d => ({...d, materials: e.target.value}))} placeholder="Lana, crochet, relleno..." />
+                <BulletTextarea rows={4} value={draft.materials} onChange={materials => setDraft(d => ({ ...d, materials }))} placeholder="Escribe los materiales de tu proyecto..." />
               </label>
               <label>Notas
                 <textarea rows={2} value={draft.notes} onChange={e => setDraft(d => ({...d, notes: e.target.value}))} placeholder="Ideas, detalles y avances" />
               </label>
               <div className="kuro-projects-formactions">
                 <button type="button" className="kuro-projects-secondary" onClick={() => setFormOpen(false)} disabled={saving}>Cancelar</button>
-                <button type="submit" className="kuro-projects-primary" disabled={saving || !draft.name.trim()}><Check size={17}/>{saving ? 'Guardando...' : 'Guardar proyecto'}</button>
+                <button type="submit" className="kuro-projects-primary" disabled={!ownerId || saving || !draft.name.trim()}><Check size={17}/>{saving ? 'Guardando...' : 'Guardar proyecto'}</button>
               </div>
             </form>
           </div>

@@ -99,7 +99,8 @@ export default function RichTextEditor({
     if (!editor || content === lastEmittedRef.current) return;
     const prepared = prepareContent(content);
     if (editor.getHTML() !== prepared) {
-      editor.commands.setContent(prepared, { emitUpdate: false });
+      editor.chain().setContent(prepared, { emitUpdate: false })
+        .command(({ tr }) => { tr.setMeta('addToHistory', false); return true; }).run();
     }
   }, [editor, content]);
 
