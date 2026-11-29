@@ -584,8 +584,8 @@ export default function BookEditor({
       type: 'text',
       x: 60,
       y: 70,
-      width: 280,
-      height: 140,
+      width: preset === 'title' ? 160 : preset === 'subtitle' ? 140 : 110,
+      height: preset === 'title' ? 48 : preset === 'subtitle' ? 36 : 24,
       content: '',
       textStyle: {
         variant: preset,
