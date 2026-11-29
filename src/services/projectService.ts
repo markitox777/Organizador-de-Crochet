@@ -13,6 +13,7 @@ export type CrochetProject = {
   /** Precio en pesos chilenos. Opcional para proyectos de versiones anteriores. */
   price?: number;
   bookId?: string | null;
+  referenceImage?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -111,6 +112,19 @@ function readPrice(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+// Solo miniaturas rasterizadas; nunca URLs externas ni SVG.
+function readReferenceImage(value: unknown): string | null {
+  return typeof value === 'string' && value.length <= 180000 &&
+    /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
+    ? value : null;
+}
+function validateReferenceImage(value: string | null): string | null {
+  if (value === null) return null;
+  const image = readReferenceImage(value);
+  if (!image) throw new Error('La imagen de referencia no es válida o es demasiado grande.');
+  return image;
+}
+
 function fromRow(row: ProjectRow): CrochetProject {
   const data = readPayload(row.data);
   const status = STATUSES.includes(data.status as ProjectStatus) ? data.status as ProjectStatus : 'pendiente';
@@ -126,6 +140,7 @@ function fromRow(row: ProjectRow): CrochetProject {
     materials: readString(data.materials),
     notes: readString(data.notes),
     price: readPrice(data.price),
+    referenceImage: readReferenceImage(data.referenceImage),
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -176,7 +191,8 @@ export async function saveCloudProject(project: CrochetProject, ownerId: string,
     progress: project.status === 'terminado' ? 100 : Math.max(0, Math.min(100, project.progress)),
     materials: project.materials,
     notes: project.notes,
-    price
+    price,
+    ...(project.referenceImage !== undefined ? { referenceImage: validateReferenceImage(project.referenceImage) } : {})
   };
   const previousTime = previous ? Date.parse(previous.updated_at) : 0;
   const updatedAt = new Date(Math.max(Date.now(), previousTime + 1)).toISOString();

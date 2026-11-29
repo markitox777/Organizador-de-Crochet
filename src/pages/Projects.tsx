@@ -9,10 +9,10 @@ import '../styles/projects.css';
 import BulletTextarea from '../components/editor/BulletTextarea';
 
 type ProjectDraft = Pick<CrochetProject,
-  'name' | 'description' | 'status' | 'progress' | 'materials' | 'notes' | 'bookId'> & { price: number };
+  'name' | 'description' | 'status' | 'progress' | 'materials' | 'notes' | 'bookId' | 'referenceImage'> & { price: number };
 
 const INITIAL_DRAFT: ProjectDraft = {
-  name: '', description: '', status: 'pendiente', progress: 0, materials: '', notes: '', bookId: null, price: 0
+  name: '', description: '', status: 'pendiente', progress: 0, materials: '', notes: '', bookId: null, price: 0, referenceImage: null
 };
 const formatMoney = (value: number) => new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 }).format(value);
 const STATUS: Record<ProjectStatus, string> = {
@@ -23,6 +23,37 @@ type ProjectsProps = {
   onOpenBook?: (bookId: string) => void;
   requestedProjectId?: string | null;
 };
+
+// Reducir la imagen antes de enviarla a Supabase.
+async function makeReferenceImage(file: File): Promise<string> {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type) || file.size > 10 * 1024 * 1024) {
+    throw new Error('Selecciona una imagen JPG, PNG o WebP de hasta 10 MB.');
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve();
+      image.onerror = () => reject(new Error('No se pudo abrir la imagen.'));
+      image.src = url;
+    });
+    if (!image.naturalWidth || !image.naturalHeight) throw new Error('Imagen inválida.');
+    const scale = Math.min(1, 400 / image.naturalWidth, 400 / image.naturalHeight);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('No se pudo preparar la miniatura.');
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.85, 0.7, 0.5, 0.3]) {
+      const result = canvas.toDataURL('image/jpeg', quality);
+      if (result.startsWith('data:image/jpeg;base64,') && result.length <= 180000) return result;
+    }
+    throw new Error('No se pudo reducir la imagen. Prueba con otra.');
+  } finally { URL.revokeObjectURL(url); }
+}
 
 export default function Projects({ onOpenBook, requestedProjectId = null }: ProjectsProps) {
   const [ownerId, setOwnerId] = useState<string | null>(null);
@@ -38,6 +69,31 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
   const [formOpen, setFormOpen] = useState(false);
   const [draft, setDraft] = useState<ProjectDraft>({ ...INITIAL_DRAFT });
   const [saving, setSaving] = useState(false);
+  const [imageBusy, setImageBusy] = useState(false);
+  const [imageError, setImageError] = useState('');
+  const imageGeneration = useRef(0);
+  useEffect(() => () => { imageGeneration.current++; }, []);
+
+  async function selectReference(file?: File) {
+    if (!file) return;
+    const generation = ++imageGeneration.current;
+    setImageBusy(true);
+    setImageError('');
+    try {
+      const referenceImage = await makeReferenceImage(file);
+      if (generation === imageGeneration.current) setDraft(d => ({ ...d, referenceImage }));
+    } catch (err) {
+      if (generation === imageGeneration.current) setImageError(err instanceof Error ? err.message : 'No se pudo cargar la imagen.');
+    } finally {
+      if (generation === imageGeneration.current) setImageBusy(false);
+    }
+  }
+
+  function resetImagePicker() {
+    imageGeneration.current++;
+    setImageBusy(false);
+    setImageError('');
+  }
   const requestedCardRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -93,6 +149,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
   };
 
   function openNew() {
+    resetImagePicker();
     setDraft({ ...INITIAL_DRAFT });
     setEditingId(null);
     setError('');
@@ -100,8 +157,9 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
   }
 
   function openEdit(project: CrochetProject) {
+    resetImagePicker();
     const { name, description, status, progress, materials, notes, bookId } = project;
-    setDraft({ name, description, status, progress, materials, notes, bookId: bookId ?? null, price: project.price ?? 0 });
+    setDraft({ name, description, status, progress, materials, notes, bookId: bookId ?? null, price: project.price ?? 0, referenceImage: project.referenceImage ?? null });
     setEditingId(project.id);
     setError('');
     setFormOpen(true);
@@ -109,6 +167,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (imageBusy) return;
     if (!ownerId || !draft.name.trim() || saving) return;
     if (!Number.isSafeInteger(draft.price) || draft.price < 0) {
       setError('Ingresa un precio válido en pesos chilenos.');
@@ -214,7 +273,10 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
                 <span className={`kuro-projects-status is-${project.status}`}>{STATUS[project.status]}</span>
                 <span className="kuro-projects-heart" aria-hidden="true">♡</span>
               </div>
-              <h3>{project.name}</h3>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                {project.referenceImage && <img src={project.referenceImage} alt="Imagen de referencia" loading="lazy" style={{ width: 90, height: 90, maxWidth: '35%', objectFit: 'contain', borderRadius: 12, background: '#fff5fa', border: '1px solid #edcede', flexShrink: 0 }} />}
+                <h3>{project.name}</h3>
+              </div>
               <p className="kuro-projects-details"><strong>Precio:</strong> {formatMoney(project.price ?? 0)}</p>
               {project.description && <p className="kuro-projects-description">{project.description}</p>}
               {project.bookId && (
@@ -251,6 +313,18 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
               <button type="button" aria-label="Cerrar" onClick={() => setFormOpen(false)} disabled={saving}><X size={20}/></button>
             </div>
             <form onSubmit={event => void submit(event)}>
+              <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
+                <label>Imagen de referencia (opcional)
+                  <input type="file" accept="image/jpeg,image/png,image/webp" disabled={saving || imageBusy}
+                    onChange={event => { const file = event.currentTarget.files?.[0]; event.currentTarget.value = ''; void selectReference(file); }} />
+                </label>
+                {draft.referenceImage && <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
+                  <img src={draft.referenceImage} alt="Vista previa" style={{ width: 90, height: 90, objectFit: 'contain', borderRadius: 12, border: '1px solid #edcede' }} />
+                  <button type="button" disabled={saving || imageBusy} className="kuro-projects-secondary" onClick={() => { resetImagePicker(); setDraft(d => ({ ...d, referenceImage: null })); }}>Quitar imagen</button>
+                </div>}
+                {imageBusy && <small role="status">Preparando imagen...</small>}
+                {imageError && <small role="alert">{imageError}</small>}
+              </div>
               <label>Nombre del proyecto *
                 <input required maxLength={100} value={draft.name} onChange={e => setDraft(d => ({...d, name: e.target.value}))} placeholder="Ej. Conejito de crochet" autoFocus />
               </label>
@@ -302,7 +376,7 @@ export default function Projects({ onOpenBook, requestedProjectId = null }: Proj
               </label>
               <div className="kuro-projects-formactions">
                 <button type="button" className="kuro-projects-secondary" onClick={() => setFormOpen(false)} disabled={saving}>Cancelar</button>
-                <button type="submit" className="kuro-projects-primary" disabled={!ownerId || saving || !draft.name.trim()}><Check size={17}/>{saving ? 'Guardando...' : 'Guardar proyecto'}</button>
+                <button type="submit" className="kuro-projects-primary" disabled={!ownerId || saving || imageBusy || !draft.name.trim()}><Check size={17}/>{saving ? 'Guardando...' : 'Guardar proyecto'}</button>
               </div>
             </form>
           </div>

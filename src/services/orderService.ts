@@ -27,6 +27,7 @@ export type CrochetOrder = {
   notes: string;
   projectId: string | null; // Referencia opcional a Mis proyectos
   bookId?: string | null; // Mini libro elegido directamente, sin depender de la carpeta
+  referenceImage?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -42,7 +43,7 @@ export type OrderInput = Pick<
   | 'status'
   | 'notes'
   | 'projectId'
-> & { bookId?: string | null };
+> & { bookId?: string | null; referenceImage?: string | null };
 
 export function getPaymentStatus(order: CrochetOrder): PaymentStatus {
   if (order.price > 0 && order.amountPaid >= order.price) return 'pagado';
@@ -150,11 +151,25 @@ function payloadOf(value: unknown): Record<string, unknown> {
 }
 const str = (v: unknown) => typeof v === 'string' ? v : '';
 const money = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : 0;
+// Solo miniaturas rasterizadas; nunca URLs externas ni SVG.
+function readReferenceImage(value: unknown): string | null {
+  return typeof value === 'string' && value.length <= 180000 &&
+    /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
+    ? value : null;
+}
+function validateReferenceImage(value: string | null): string | null {
+  if (value === null) return null;
+  const image = readReferenceImage(value);
+  if (!image) throw new Error('La imagen de referencia no es válida o es demasiado grande.');
+  return image;
+}
+
 function fromRow(row: Row): CrochetOrder {
   const d = payloadOf(row.data);
   return { id: row.id, title: row.title, projectId: row.project_id, bookId: row.book_id,
     clientName: str(d.clientName), description: str(d.description), deliveryDate: str(d.deliveryDate),
     price: money(d.price), amountPaid: money(d.amountPaid), notes: str(d.notes),
+    referenceImage: readReferenceImage(d.referenceImage),
     status: STATUSES.includes(d.status as OrderStatus) ? d.status as OrderStatus : 'pendiente',
     createdAt: row.created_at, updatedAt: row.updated_at };
 }
@@ -179,7 +194,8 @@ export async function saveCloudOrder(order: CrochetOrder, ownerId: string, isUpd
   if (!isUpdate && previous) throw new Error('Ya existe un pedido con este identificador.');
   const next = { title: order.title.trim(), project_id: projectId, book_id: bookId,
     data: { ...(previous ? payloadOf(previous.data) : {}), clientName: order.clientName.trim(), description: order.description,
-      deliveryDate: order.deliveryDate, price: order.price, amountPaid: order.amountPaid, status: order.status, notes: order.notes },
+      deliveryDate: order.deliveryDate, price: order.price, amountPaid: order.amountPaid, status: order.status, notes: order.notes,
+      ...(order.referenceImage !== undefined ? { referenceImage: validateReferenceImage(order.referenceImage) } : {}) },
     updated_at: new Date(Math.max(Date.now(), previous ? Date.parse(previous.updated_at) + 1 : 0)).toISOString() };
   await checkOwner(ownerId);
   const result = previous
