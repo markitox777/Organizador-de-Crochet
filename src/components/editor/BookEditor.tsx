@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Editor } from '@tiptap/core';
 import { supabase } from '../../lib/supabase';
+import { uploadBookImage, resolveBookImage, isBookImageReference } from '../../services/bookImageService';
 import type {
   ChangeEvent,
   CSSProperties,
@@ -21,7 +22,7 @@ import {
   Check,
   X,
   PanelsTopLeft,
-  MoreHorizontal
+  MoreHorizontal, Lock, Unlock
 } from 'lucide-react';
 
 import {
@@ -32,6 +33,7 @@ import {
 
 import type {
   BookElement,
+  ImageCrop,
   BookPage,
   PaperSettings,
   PaperType,
@@ -44,9 +46,18 @@ import PageThumbnails from './PageThumbnails';
 import RichTextEditor from './RichTextEditor';
 import { getRecentColors, rememberColor } from '../../services/editorPreferencesService';
 
+// La propiedad opcional se conserva en el JSON del libro, sin migración de registros.
+type LockableElement = BookElement & { locked?: boolean };
+const fullCrop: ImageCrop = { x: 0, y: 0, width: 1, height: 1 };
+const cropOf = (element: BookElement): ImageCrop => {
+  const c = element.crop;
+  return c && [c.x,c.y,c.width,c.height].every(Number.isFinite) && c.x >= 0 && c.y >= 0 && c.width > 0 && c.height > 0 && c.x+c.width <= 1.000001 && c.y+c.height <= 1.000001 ? c : fullCrop;
+};
+const isLocked = (element?: BookElement) => (element as LockableElement | undefined)?.locked === true;
+
 type Interaction = {
   id: string;
-  mode: 'move' | 'resize' | 'frame';
+  mode: 'move' | 'resize' | 'frame' | 'crop';
   edge?: 'left' | 'right' | 'top' | 'bottom';
   pointerX: number;
   pointerY: number;
@@ -57,6 +68,7 @@ type Interaction = {
   pointerId: number;
   pageIndex: number;
   pageHeight: number;
+  startCrop?: ImageCrop;
   textScale?: {
     editor: Editor;
     baseSize: number;
@@ -336,6 +348,8 @@ export default function BookEditor({
     string | null
   >(null);
 
+  const clipboardInsideRef = useRef(false);
+  const [copiedText, setCopiedText] = useState<BookElement | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [recentColors, setRecentColors] = useState<string[]>([]);
   const [colorError, setColorError] = useState('');
@@ -385,6 +399,35 @@ export default function BookEditor({
     refreshFormat(previous => previous + 1);
   }, []);
 
+  // Las URLs firmadas existen solo para la visualización, nunca en las páginas guardadas.
+  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  const [imageUploadBusy, setImageUploadBusy] = useState(false);
+  const imageReferencesKey = JSON.stringify([...new Set(pages.flatMap(page => page.elements
+    .filter(item => item.type === 'image' && isBookImageReference(item.content))
+    .map(item => item.content)))].sort());
+  useEffect(() => {
+    const uid = ownerRef.current;
+    if (!bookLoaded || !uid) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const references: string[] = JSON.parse(imageReferencesKey);
+    const load = async () => {
+      const entries = await Promise.all(references.map(async reference => {
+        try { return [reference, await resolveBookImage(reference, uid)] as const; }
+        catch (error) { console.error('No se pudo abrir una imagen privada:', error); return [reference, ''] as const; }
+      }));
+      if (!active) return;
+      setImageUrls(Object.fromEntries(entries));
+      timer = setTimeout(load, entries.some(([, url]) => !url) ? 15000 : 45 * 60 * 1000);
+    };
+    void load();
+    return () => { active = false; if (timer) clearTimeout(timer); };
+  }, [imageReferencesKey, bookLoaded, bookId, ownerId]);
+  const imageSource = (content: string) => isBookImageReference(content) ? imageUrls[content] || undefined : content;
+  // Copia derivada para las miniaturas; no modificar el estado persistente.
+  const thumbnailPages = pages.map(page => ({ ...page, elements: page.elements.map(item =>
+    item.type === 'image' ? { ...item, content: imageSource(item.content) ?? '' } : item) }));
+
   const currentPage = pages[pageIndex];
 
   const paper: PaperSettings =
@@ -430,6 +473,7 @@ export default function BookEditor({
       }
     }
 
+    setCopiedText(null);
     void loadSavedBook();
 
     return () => {
@@ -571,7 +615,7 @@ export default function BookEditor({
     updatePage(page => ({
       ...page,
       elements: page.elements.map(element =>
-        element.id === id
+        element.id === id && !isLocked(element)
           ? { ...element, ...changes }
           : element
       )
@@ -589,7 +633,7 @@ export default function BookEditor({
       content: '',
       textStyle: {
         variant: preset,
-        fontFamily: 'Arial, sans-serif',
+        fontFamily: "'Comic Sans MS', cursive",
         fontSize: preset === 'title' ? 32 : preset === 'subtitle' ? 23 : 16,
         color: '#514750',
         bold: preset !== 'normal'
@@ -614,7 +658,7 @@ export default function BookEditor({
         if (page.id !== pageId) return page;
         let pageChanged = false;
         const elements = page.elements.map(item => {
-          if (item.id !== elementId || item.type !== 'image' || item.content !== source) return item;
+          if (item.id !== elementId || item.type !== 'image' || item.content !== source || isLocked(item) || item.crop) return item;
           const factor = Math.min(item.width / naturalWidth, item.height / naturalHeight);
           if (!Number.isFinite(factor) || factor <= 0) return item;
           const width = naturalWidth * factor;
@@ -631,60 +675,45 @@ export default function BookEditor({
     });
   };
 
-  const addImage = (
-    event: ChangeEvent<HTMLInputElement>
-  ) => {
+  const addImage = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-
-    if (!file) return;
-
-    if (
-      ![
-        'image/png',
-        'image/jpeg',
-        'image/webp'
-      ].includes(file.type)
-    ) {
-      alert('Selecciona una imagen JPG, PNG o WebP.');
-      event.target.value = '';
-      return;
-    }
-
-    if (file.size > 2 * 1024 * 1024) {
-      alert('La imagen no puede superar los 2 MB.');
-      event.target.value = '';
-      return;
-    }
-
-    const targetPageId = currentPage.id;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const content = reader.result;
-      if (typeof content !== 'string') return;
-      const image = new Image();
-      image.onload = () => {
-        if (!image.naturalWidth || !image.naturalHeight) return;
-        const scale = Math.min(1, 240 / image.naturalWidth, 240 / image.naturalHeight);
-        const width = image.naturalWidth * scale;
-        const height = image.naturalHeight * scale;
-        const element: BookElement = {
-          id: crypto.randomUUID(), type: 'image', x: 90, y: 120,
-          width, height, content
-        };
-        setPages(previous => previous.map(page => page.id === targetPageId
-          ? { ...page, elements: [...page.elements, element] } : page));
-        setSelectedId(element.id);
-      };
-      image.onerror = () => alert('No se pudo leer la imagen.');
-      image.src = content;
-    };
-    reader.onerror = () => alert('No se pudo leer el archivo.');
-    reader.readAsDataURL(file);
     event.target.value = '';
+    const uid = ownerRef.current;
+    if (!file || !uid || !bookLoaded || imageUploadBusy) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      alert('Selecciona una imagen JPG, PNG o WebP.'); return;
+    }
+    if (file.size > 20 * 1024 * 1024) { alert('La imagen original no puede superar los 20 MB.'); return; }
+    const targetPageId = currentPage.id;
+    const localUrl = URL.createObjectURL(file);
+    setImageUploadBusy(true);
+    try {
+      const image = new Image();
+      await new Promise<void>((resolve, reject) => {
+        image.onload = () => resolve();
+        image.onerror = () => reject(new Error('No se pudo leer la imagen.'));
+        image.src = localUrl;
+      });
+      if (!image.naturalWidth || !image.naturalHeight) throw new Error('Imagen vacía.');
+      const scale = Math.min(1, 240 / image.naturalWidth, 240 / image.naturalHeight);
+      const content = await uploadBookImage(file, bookId, uid, 'page');
+      if (ownerRef.current !== uid || !editorRootRef.current) return;
+      const element: BookElement = { id: crypto.randomUUID(), type: 'image', x: 90, y: 120,
+        width: image.naturalWidth * scale, height: image.naturalHeight * scale, content };
+      setPages(previous => previous.map(page => page.id === targetPageId
+        ? { ...page, elements: [...page.elements, element] } : page));
+      setSelectedId(element.id);
+    } catch (error) {
+      console.error(error);
+      alert(error instanceof Error ? error.message : 'No se pudo subir la imagen.');
+    } finally {
+      URL.revokeObjectURL(localUrl);
+      setImageUploadBusy(false);
+    }
   };
 
   const deleteSelected = () => {
-    if (!selectedId) return;
+    if (!selectedId || isLocked(currentPage.elements.find(element => element.id === selectedId))) return;
 
     updatePage(page => ({
       ...page,
@@ -701,7 +730,7 @@ export default function BookEditor({
   const moveLayer = (
     direction: 'forward' | 'backward'
   ) => {
-    if (!selectedId) return;
+    if (!selectedId || isLocked(currentPage.elements.find(element => element.id === selectedId))) return;
 
     updatePage(page => {
       const elements = [...page.elements];
@@ -736,12 +765,72 @@ export default function BookEditor({
     });
   };
 
+  const pagesRef = useRef(pages);
+  pagesRef.current = pages;
+  // Mover el mismo elemento, sin duplicarlo ni cambiar la fuente o el tamaño.
+  const transferText = useCallback((sourceIndex: number, id: string, targetId: string, originalPosition: { x: number; y: number }) => {
+    const latest = pagesRef.current;
+    const source = latest[sourceIndex];
+    const targetIndex = latest.findIndex(page => page.id === targetId);
+    const target = latest[targetIndex];
+    const element = source?.elements.find(item => item.id === id && item.type === 'text');
+    if (!source || !target || !element || isLocked(element) || source.id === target.id) return;
+    const height = getPageHeight((target.paper ?? DEFAULT_PAPER).size);
+    if (element.height > height || element.width > PAGE_WIDTH) {
+      alert('El cuadro es demasiado grande para la página de destino. Ajusta su tamaño primero.');
+      return;
+    }
+    setPages(previous => {
+      const item = previous.find(page => page.id === source.id)?.elements.find(item => item.id === id);
+      if (!item || isLocked(item) || !previous.some(page => page.id === targetId)) return previous;
+      const moved = { ...item, x: Math.max(0, Math.min(originalPosition.x, PAGE_WIDTH - item.width)),
+        y: Math.max(0, Math.min(originalPosition.y, height - item.height)) };
+      return previous.map(page => page.id === source.id ? { ...page, elements: page.elements.filter(item => item.id !== id) }
+        : page.id === targetId ? { ...page, elements: [...page.elements, moved] } : page);
+    });
+    setEditingId(null);
+    setPageIndex(targetIndex);
+    setSelectedId(id);
+    setMobilePagesOpen(false);
+  }, []);
+
   // El gesto se escucha a nivel de ventana: funciona incluso cuando el dedo
   // sale del botón o el navegador cambia el objetivo de los eventos.
   useEffect(() => {
+    let highlighted: HTMLElement | null = null;
+    const clearHighlight = () => {
+      highlighted?.removeAttribute('data-kuro-drop-hover');
+      highlighted = null;
+    };
+    const findPageTarget = (event: PointerEvent, interaction: Interaction) => {
+      if (interaction.mode !== 'move' || Math.hypot(event.clientX - interaction.pointerX, event.clientY - interaction.pointerY) < 8) return null;
+      const latest = pagesRef.current;
+      const element = latest[interaction.pageIndex]?.elements.find(item => item.id === interaction.id);
+      if (!element || element.type !== 'text' || isLocked(element)) return null;
+      const panel = editorRootRef.current?.querySelector('#kuro-pages-panel');
+      const thumbnail = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.kuro-thumbnail');
+      if (!panel || !thumbnail || !panel.contains(thumbnail)) return null;
+      const thumbnails = Array.from(panel.querySelectorAll('.kuro-thumbnail'));
+      const index = thumbnails.indexOf(thumbnail);
+      const page = latest[index];
+      if (!page || index === interaction.pageIndex) return null;
+      return { thumbnail, pageId: page.id };
+    };
     const handlePointerMove = (event: PointerEvent) => {
       const interaction = interactionRef.current;
       if (!interaction || event.pointerId !== interaction.pointerId) return;
+      const destination = findPageTarget(event, interaction);
+      if (highlighted !== (destination?.thumbnail ?? null)) {
+        clearHighlight();
+        if (destination) {
+          highlighted = destination.thumbnail;
+          highlighted.setAttribute('data-kuro-drop-hover', 'true');
+        }
+      }
+      if (destination) {
+        if (event.cancelable) event.preventDefault();
+        return;
+      }
 
       if (event.cancelable) event.preventDefault();
       const pageWidth = pageRef.current?.clientWidth ?? PAGE_WIDTH;
@@ -819,7 +908,28 @@ export default function BookEditor({
         if (index !== interaction.pageIndex) return page;
         let changed = false;
         const elements = page.elements.map(item => {
-          if (item.id !== interaction.id) return item;
+          if (item.id !== interaction.id || isLocked(item)) return item;
+          if (interaction.mode === 'crop' && item.type === 'image' && interaction.startCrop) {
+            const c = interaction.startCrop;
+            const sw = interaction.startWidth, sh = interaction.startHeight;
+            const sx = interaction.startX, sy = interaction.startY;
+            if (sw <= 0 || sh <= 0) return item;
+            const px = sw / c.width, py = sh / c.height;
+            const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+            const minW = Math.min(sw, 24), minH = Math.min(sh, 24);
+            let l = 0, r = sw, t = 0, b = sh;
+            if (interaction.edge === 'left') l = clamp(deltaX, Math.max(-c.x*px, -sx), sw-minW);
+            if (interaction.edge === 'right') r = clamp(sw+deltaX, minW, Math.min((1-c.x)*px, PAGE_WIDTH-sx));
+            if (interaction.edge === 'top') t = clamp(deltaY, Math.max(-c.y*py, -sy), sh-minH);
+            if (interaction.edge === 'bottom') b = clamp(sh+deltaY, minH, Math.min((1-c.y)*py, interaction.pageHeight-sy));
+            const width = r-l, height = b-t;
+            const x = sx+l, y = sy+t;
+            const cx = clamp(c.x+l/px,0,1), cy = clamp(c.y+t/py,0,1);
+            const crop = { x: cx, y: cy, width: Math.min(1-cx,width/px), height: Math.min(1-cy,height/py) };
+            if (x === item.x && y === item.y && width === item.width && height === item.height) return item;
+            changed = true;
+            return { ...item, x, y, width, height, crop };
+          }
           if (interaction.mode === 'move') {
             const x = Math.max(0, Math.min(PAGE_WIDTH - item.width,
               Math.round(interaction.startX + deltaX)));
@@ -875,8 +985,13 @@ export default function BookEditor({
     };
 
     const handlePointerEnd = (event: PointerEvent) => {
-      if (interactionRef.current?.pointerId === event.pointerId) {
-        interactionRef.current = null;
+      const interaction = interactionRef.current;
+      if (interaction?.pointerId !== event.pointerId) return;
+      interactionRef.current = null;
+      const destination = event.type === 'pointerup' ? findPageTarget(event, interaction) : null;
+      clearHighlight();
+      if (destination) {
+        transferText(interaction.pageIndex, interaction.id, destination.pageId, { x: interaction.startX, y: interaction.startY });
       }
     };
 
@@ -884,21 +999,27 @@ export default function BookEditor({
     window.addEventListener('pointerup', handlePointerEnd, true);
     window.addEventListener('pointercancel', handlePointerEnd, true);
     return () => {
+      clearHighlight();
       window.removeEventListener('pointermove', handlePointerMove, true);
       window.removeEventListener('pointerup', handlePointerEnd, true);
       window.removeEventListener('pointercancel', handlePointerEnd, true);
     };
-  }, []);
+  }, [transferText]);
 
   const startInteraction = (
     event: ReactPointerEvent<HTMLDivElement>,
     element: BookElement,
-    mode: 'move' | 'resize' | 'frame',
+    mode: 'move' | 'resize' | 'frame' | 'crop',
     edge?: Interaction['edge']
   ) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     event.preventDefault();
     event.stopPropagation();
+    if (isLocked(element)) {
+      setEditingId(null);
+      setSelectedId(element.id);
+      return;
+    }
 
     // Sacar el foco del editor impide que el teclado se vuelva a abrir.
     const focused = document.activeElement;
@@ -928,6 +1049,7 @@ export default function BookEditor({
     }
     interactionRef.current = {
       textScale,
+      startCrop: element.type === 'image' ? { ...cropOf(element) } : undefined,
       edge,
       id: element.id,
       mode,
@@ -1053,7 +1175,57 @@ export default function BookEditor({
   const selectedText = currentPage.elements.find(
     element => element.id === selectedId && element.type === 'text'
   );
-  const activeEditor = selectedText ? editors.get(selectedText.id) : undefined;
+  const selectedElement = currentPage.elements[selectedIndex];
+  const selectedLocked = isLocked(selectedElement);
+  const toggleElementLock = () => {
+    if (!selectedElement) return;
+    if (selectedElement.type === 'text' && !isLocked(selectedElement)) {
+      const plain = new DOMParser().parseFromString(selectedElement.content, 'text/html').body.textContent ?? '';
+      if (!plain.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()) return;
+    }
+    setEditingId(null);
+    updatePage(page => ({ ...page, elements: page.elements.map(item => item.id === selectedElement.id
+      ? { ...item, locked: !isLocked(item) } : item) }));
+  };
+  const copyTextBox = () => {
+    if (!selectedText) return;
+    setCopiedText({ ...selectedText, ...(selectedText.textStyle ? { textStyle: { ...selectedText.textStyle } } : {}) });
+  };
+  const pasteTextBox = () => {
+    if (!copiedText || !bookLoaded) return;
+    if (copiedText.width > PAGE_WIDTH || copiedText.height > pageHeight) {
+      alert('El cuadro copiado es demasiado grande para esta página.');
+      return;
+    }
+    const copy: LockableElement = { ...copiedText, locked: false, id: crypto.randomUUID(),
+      x: Math.max(0, Math.min(PAGE_WIDTH - copiedText.width, copiedText.x + 12)),
+      y: Math.max(0, Math.min(pageHeight - copiedText.height, copiedText.y + 12)),
+      ...(copiedText.textStyle ? { textStyle: { ...copiedText.textStyle } } : {}) };
+    updatePage(page => ({ ...page, elements: [...page.elements, copy] }));
+    setEditingId(null);
+    setSelectedId(copy.id);
+  };
+  useEffect(() => {
+    if (!bookLoaded) return;
+    const root = editorRootRef.current;
+    if (!root) return;
+    const track = (event: PointerEvent) => { clipboardInsideRef.current = event.target instanceof Node && root.contains(event.target); };
+    const keys = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
+      const target = event.target;
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input,textarea,select,[contenteditable="true"]'))) return;
+      if (!clipboardInsideRef.current && !(target instanceof Node && root.contains(target))) return;
+      if (target instanceof Node && target !== document.body && !root.contains(target)) return;
+      if (editingId || interactionRef.current) return;
+      const key = event.key.toLowerCase();
+      if (key === 'c' && selectedText) { event.preventDefault(); copyTextBox(); }
+      else if (key === 'v' && copiedText) { event.preventDefault(); pasteTextBox(); }
+    };
+    window.addEventListener('pointerdown', track, true);
+    window.addEventListener('keydown', keys, true);
+    return () => { window.removeEventListener('pointerdown', track, true); window.removeEventListener('keydown', keys, true); };
+  }, [bookLoaded, selectedText, copiedText, editingId, currentPage.id, pageHeight]);
+  const activeEditor = selectedText && !selectedLocked ? editors.get(selectedText.id) : undefined;
   const editing = !!selectedText && editingId === selectedText.id;
   // El historial de StarterKit pertenece a cada cuadro de texto.
   useEffect(() => {
@@ -1153,15 +1325,23 @@ export default function BookEditor({
     });
   };
 
-  const canMoveBackward = selectedIndex > 0;
+  const canMoveBackward = !selectedLocked && selectedIndex > 0;
 
   const canMoveForward =
-    selectedIndex >= 0 &&
+    !selectedLocked && selectedIndex >= 0 &&
     selectedIndex <
       currentPage.elements.length - 1;
 
   return (
     <section className="kuro-editor" ref={editorRootRef}>
+      <style>{`
+        .kuro-editor .kuro-thumbnail[data-kuro-drop-hover="true"] {
+          outline: 2px solid #d879a9;
+          outline-offset: 3px;
+          background: #fde7f1;
+          box-shadow: 0 0 0 5px #f7d6e7;
+        }
+      `}</style>
       <div className="kuro-editor-top">
         <div className="kuro-editor-heading">
           <BookOpen size={22} />
@@ -1201,13 +1381,20 @@ export default function BookEditor({
           </button>
           <label className="kuro-mobile-image-button">
             <ImagePlus size={19} /><span>Imagen</span>
-            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { addImage(event); setMobileToolsOpen(false); }} disabled={!bookLoaded} hidden />
+            <input type="file" accept="image/png,image/jpeg,image/webp" onChange={event => { void addImage(event); setMobileToolsOpen(false); }} disabled={!bookLoaded || imageUploadBusy} hidden />
           </label>
           <button type="button" className={paperPanelOpen ? 'is-active' : ''}
             onClick={() => { setPaperPanelOpen(previous => !previous); setMobileToolsOpen(false); }}
             disabled={!bookLoaded} aria-expanded={paperPanelOpen}>
             <FileText size={19} /><span>Papel</span>
           </button>
+          {bookLoaded && selectedElement && (
+            <button type="button" className={selectedLocked ? 'is-active' : ''}
+              onClick={toggleElementLock} aria-pressed={selectedLocked}>
+              {selectedLocked ? <Unlock size={19} /> : <Lock size={19} />}
+              <span>{selectedLocked ? 'Desfijar' : 'Fijar'}</span>
+            </button>
+          )}
           <button type="button" className={mobileToolsOpen ? 'is-active' : ''}
             onClick={() => setMobileToolsOpen(previous => !previous)}
             disabled={!bookLoaded} aria-expanded={mobileToolsOpen} aria-controls="kuro-mobile-more-menu">
@@ -1224,7 +1411,7 @@ export default function BookEditor({
             <button type="button" onClick={() => { moveLayer('backward'); setMobileToolsOpen(false); }} disabled={!canMoveBackward}>
               <ArrowDown size={17} /> Atrás
             </button>
-            <button type="button" className="kuro-mobile-danger" onClick={() => { deleteSelected(); setMobileToolsOpen(false); }} disabled={!selectedId}>
+            <button type="button" className="kuro-mobile-danger" onClick={() => { deleteSelected(); setMobileToolsOpen(false); }} disabled={!selectedId || selectedLocked}>
               <Trash2 size={17} /> Eliminar
             </button>
           </div>
@@ -1254,7 +1441,7 @@ export default function BookEditor({
               type="file"
               accept="image/png,image/jpeg,image/webp"
               onChange={addImage}
-              disabled={!bookLoaded}
+              disabled={!bookLoaded || imageUploadBusy}
               hidden
             />
           </label>
@@ -1306,18 +1493,27 @@ export default function BookEditor({
 
         <div className="kuro-tool-divider" />
 
+        {bookLoaded && selectedElement && (
+          <button type="button" className={selectedLocked ? 'kuro-tool-active' : ''}
+            onClick={toggleElementLock} aria-pressed={selectedLocked}
+            title={selectedLocked ? 'Desfijar elemento' : 'Fijar elemento'}>
+            {selectedLocked ? <Unlock size={19} /> : <Lock size={19} />}
+            <span>{selectedLocked ? 'Desfijar' : 'Fijar'}</span>
+          </button>
+        )}
+
         <button
           type="button"
           className="kuro-delete-button"
           onClick={deleteSelected}
-          disabled={!bookLoaded || !selectedId}
+          disabled={!bookLoaded || !selectedId || selectedLocked}
         >
           <Trash2 size={19} />
           <span>Eliminar</span>
         </button>
       </div>
 
-      {selectedText && (
+      {selectedText && !selectedLocked && (
         <div className="kuro-top-text-format" role="toolbar" aria-label="Formato de texto">
           <span className="kuro-format-caption">Formato de texto</span>
           <div className="kuro-format-actions">
@@ -1558,7 +1754,7 @@ export default function BookEditor({
         {bookLoaded && (
           <div id="kuro-pages-panel" className="kuro-mobile-pages-container">
           <PageThumbnails
-            pages={pages}
+            pages={thumbnailPages}
             activeIndex={pageIndex}
             onSelect={changePage}
             onAdd={addPage}
@@ -1619,7 +1815,7 @@ export default function BookEditor({
                     zIndex: index + 1,
                     minHeight: 0,
                     minWidth: 0,
-                    ...(editingId !== element.id ? { touchAction: 'none', cursor: 'grab', userSelect: 'none' } : {}),
+                    ...(editingId !== element.id ? { touchAction: 'none', cursor: isLocked(element) ? 'default' : 'grab', userSelect: 'none' } : {}),
                     ...(element.type === 'image' ? { minWidth: 0 } : {})
                   }}
                   onPointerDown={event => {
@@ -1631,13 +1827,13 @@ export default function BookEditor({
                     startInteraction(event, element, 'move');
                   }}
                   onDoubleClick={event => {
-                    if (element.type !== 'text') return;
+                    if (element.type !== 'text' || isLocked(element)) return;
                     event.stopPropagation();
                     setSelectedId(element.id);
                     setEditingId(element.id);
                   }}
                   onPointerUp={event => {
-                    if (event.pointerType !== 'touch' || element.type !== 'text' || editingId === element.id) return;
+                    if (event.pointerType !== 'touch' || element.type !== 'text' || isLocked(element) || editingId === element.id) return;
                     const previous = lastTap.current;
                     const now = Date.now();
                     if (previous?.id === element.id && now - previous.time < 350 && Math.hypot(event.clientX - previous.x, event.clientY - previous.y) < 20) {
@@ -1657,37 +1853,46 @@ export default function BookEditor({
                       onChange={html => updateElement(element.id, { content: html })}
                       onSizeChange={(width, height) => updateElement(element.id, { width, height })}
                       onSelect={() => setSelectedId(element.id)}
-                      editable={editingId === element.id}
+                      editable={!isLocked(element) && editingId === element.id}
                       onEditorReady={registerEditor}
                       onEditorStateChange={refreshToolbar}
                     />
                   ) : (
-                    <img
-                      src={element.content}
-                      alt="Imagen del mini libro"
-                      style={{ width: '100%', height: '100%', objectFit: 'contain', cursor: 'grab', touchAction: 'none', userSelect: 'none', display: 'block' }}
-                      onLoad={event => {
-                        const image = event.currentTarget;
-                        fitImageFrame(currentPage.id, element.id, element.content, image.naturalWidth, image.naturalHeight);
-                      }}
-                      draggable={false}
-                    />
+                    <div style={{ position: 'relative', width: '100%', height: '100%', overflow: 'hidden', pointerEvents: 'none' }}>
+                      <img
+                        src={imageSource(element.content)}
+                        alt="Imagen del mini libro"
+                        style={element.crop ? {
+                          position: 'absolute', display: 'block', maxWidth: 'none', maxHeight: 'none',
+                          width: `${100 / cropOf(element).width}%`, height: `${100 / cropOf(element).height}%`,
+                          left: `${-100 * cropOf(element).x / cropOf(element).width}%`,
+                          top: `${-100 * cropOf(element).y / cropOf(element).height}%`,
+                          objectFit: 'fill', pointerEvents: 'none', userSelect: 'none'
+                        } : { width: '100%', height: '100%', objectFit: 'contain', display: 'block', pointerEvents: 'none' }}
+                        onLoad={event => {
+                          const image = event.currentTarget;
+                          fitImageFrame(currentPage.id, element.id, element.content, image.naturalWidth, image.naturalHeight);
+                        }}
+                        draggable={false}
+                      />
+                    </div>
                   )}
 
-                  {selectedId === element.id && (
+                  {isLocked(element) && selectedId === element.id && <span title={element.type === 'text' ? 'Texto fijado' : 'Imagen fijada'} style={{ position: 'absolute', top: 2, right: 2, pointerEvents: 'none', background: '#fff3f8', color: '#92536f', borderRadius: 5, padding: 3 }}><Lock size={15}/></span>}
+                  {selectedId === element.id && !isLocked(element) && (
                     <>
-                      {element.type === 'text' && (['left', 'right', 'top', 'bottom'] as const).map(edge => {
+                      {(['left', 'right', 'top', 'bottom'] as const).map(edge => {
                         const horizontal = edge === 'top' || edge === 'bottom';
                         const labels = { left: 'izquierda', right: 'derecha', top: 'arriba', bottom: 'abajo' };
-                        return <div key={edge} role="button" aria-label={`Ajustar marco hacia ${labels[edge]}`}
-                          title={`Ajustar marco hacia ${labels[edge]} sin cambiar la letra`}
+                        return <div key={edge} role="button" aria-label={element.type === 'image' ? `Recortar imagen hacia ${labels[edge]}` : `Ajustar marco hacia ${labels[edge]}`}
+                          title={element.type === 'image' ? 'Recortar o recuperar borde de imagen' : `Ajustar marco hacia ${labels[edge]} sin cambiar la letra`}
                           style={{ position: 'absolute', zIndex: 31, touchAction: 'none', userSelect: 'none',
                             pointerEvents: 'auto', background: '#fff', border: '1px solid #d987b0', borderRadius: 8,
                             boxSizing: 'border-box', width: horizontal ? 24 : 10, height: horizontal ? 10 : 24,
                             left: edge === 'left' ? 0 : edge === 'right' ? '100%' : '50%',
                             top: edge === 'top' ? 0 : edge === 'bottom' ? '100%' : '50%',
                             transform: 'translate(-50%, -50%)', cursor: horizontal ? 'ns-resize' : 'ew-resize' }}
-                          onPointerDown={event => startInteraction(event, element, 'frame', edge)}
+                          onPointerDown={event => startInteraction(event, element, element.type === 'image' ? 'crop' : 'frame', edge)}
                           onClick={event => { event.preventDefault(); event.stopPropagation(); }} />;
                       })}
                         <div

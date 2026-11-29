@@ -16,6 +16,9 @@ import {
 } from 'lucide-react';
 
 import { supabase } from '../lib/supabase';
+import { migrateLegacyBookImages } from '../services/bookImageMigration';
+import { uploadBookImage } from '../services/bookImageService';
+import PrivateBookCover from '../components/editor/PrivateBookCover';
 import BookEditor from '../components/editor/BookEditor';
 import PatternInfoPanel from '../components/editor/PatternInfoPanel';
 import type { MiniBook } from '../services/bookLibraryService';
@@ -68,6 +71,8 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
   const [bookTitle, setBookTitle] = useState('');
   const [bookCover, setBookCover] = useState('');
   const [busy, setBusy] = useState(false);
+  const [migrationProgress, setMigrationProgress] = useState('');
+  const [migrationWarning, setMigrationWarning] = useState('');
   const [imageLoading, setImageLoading] = useState(false);
 
   // Abrir el mini libro solicitado desde Mis proyectos.
@@ -86,7 +91,7 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
   const loadLibrary = async (userId: string) => {
     const [folderResult, bookResult] = await Promise.all([
       supabase.from('kurotex_folders').select('id,name,created_at').eq('user_id', userId).order('created_at'),
-      supabase.from('kurotex_books').select('id,title,folder_id,data,created_at,updated_at').eq('user_id', userId).order('updated_at', { ascending: false }),
+      supabase.from('kurotex_books').select('id,title,folder_id,cover:data->>cover,created_at,updated_at').eq('user_id', userId).order('updated_at', { ascending: false }),
     ]);
     if (folderResult.error) throw folderResult.error;
     if (bookResult.error) throw bookResult.error;
@@ -94,7 +99,7 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
     const nextLocations: Record<string, string> = {};
     const nextBooks: MiniBook[] = (bookResult.data ?? []).map(row => {
       if (row.folder_id) nextLocations[row.id] = row.folder_id;
-      return { id: row.id, title: row.title, cover: typeof row.data?.cover === 'string' ? row.data.cover : '', createdAt: row.created_at, updatedAt: row.updated_at };
+      return { id: row.id, title: row.title, cover: typeof row.cover === 'string' ? row.cover : '', createdAt: row.created_at, updatedAt: row.updated_at };
     });
     return { nextFolders, nextLocations, nextBooks };
   };
@@ -132,12 +137,32 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
     setFolderId(null); setSelectedBookId(requestedBookId);
     setShowBookForm(false); setShowFolderForm(false);
     setBookTitle(''); setBookCover(''); setEditingBookId(null); setFolderName('');
-    setLoadError(''); setLoading(true);
+    setLoadError(''); setMigrationProgress(''); setMigrationWarning(''); setLoading(true);
     if (!owner) return () => { active = false; };
-    void loadLibrary(owner).then(result => {
+    void (async () => {
+      // No migrar mientras el usuario puede editar desde esta pantalla.
+      try {
+        const result = await migrateLegacyBookImages(owner, message => {
+          if (active) setMigrationProgress(message);
+        }, () => active);
+        if (active && result.failures.length) {
+          console.warn('Migración parcial:', result.failures);
+          setMigrationWarning('Algunas imágenes antiguas se conservan. Se volverá a intentar al abrir Mis patrones.');
+        }
+      } catch (error) {
+        if (active) {
+          console.warn('Migración pendiente:', error);
+          setMigrationWarning('No se pudo completar la optimización. Tus imágenes originales se conservan.');
+        }
+      } finally {
+        if (active) setMigrationProgress('');
+      }
+      if (!active) return;
+      const result = await loadLibrary(owner);
+
       if (!active) return;
       setFolders(result.nextFolders); setLocations(result.nextLocations); setMiniBooks(result.nextBooks); setLoadedOwner(owner);
-    }).catch(error => {
+    })().catch(error => {
       console.error(error);
       if (active) setLoadError('No se pudo cargar tu biblioteca privada. Vuelve a entrar en Mis patrones.');
     }).finally(() => { if (active) setLoading(false); });
@@ -282,13 +307,19 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
 
     try {
       const userId = await requireOwner();
+      // Solo las portadas nuevas o reemplazadas se suben al bucket.
+      if (book.cover.startsWith('data:image/') && book.cover !== existing?.cover) {
+        const blob = await (await fetch(book.cover)).blob();
+        book.cover = await uploadBookImage(blob, book.id, userId, 'cover');
+      }
+      await requireOwner();
       if (existing) {
         // Preservar páginas y futuros campos JSON; rechazar cambios concurrentes.
         const { data: row, error: readError } = await supabase.from('kurotex_books')
           .select('data,updated_at').eq('user_id', userId).eq('id', book.id).single();
         if (readError || !row) throw readError ?? new Error('Libro no encontrado.');
         const { data: updated, error } = await supabase.from('kurotex_books')
-          .update({ title: book.title, data: { ...row.data, cover: book.cover }, updated_at: now })
+          .update({ title: book.title, data: { ...row.data, cover: bookCover === existing.cover ? (row.data?.cover ?? '') : book.cover }, updated_at: now })
           .eq('user_id', userId).eq('id', book.id).eq('updated_at', row.updated_at).select('id').maybeSingle();
         if (error || !updated) throw error ?? new Error('El libro cambió durante la edición.');
       } else {
@@ -498,6 +529,7 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
             type="file"
             accept="image/jpeg,image/png,image/webp"
             onChange={handleCoverChange}
+            disabled={busy || imageLoading}
             hidden
           />
         </label>
@@ -508,14 +540,12 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
 
         {bookCover && (
           <div className="kuro-library-cover-preview">
-            <img
-              src={bookCover}
-              alt="Vista previa de portada"
-            />
+            <PrivateBookCover reference={bookCover} ownerId={owner!} alt="Vista previa de portada" />
 
             <button
               type="button"
               onClick={() => setBookCover('')}
+              disabled={busy || imageLoading}
             >
               Quitar portada
             </button>
@@ -547,6 +577,8 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
       </div>
     </form>
   );
+
+  if (migrationProgress) return <section className="kuro-library"><p role="status">{migrationProgress}</p><p>Optimizando imágenes antiguas de tu cuenta. No cierres esta pestaña.</p></section>;
 
   if (loading || !owner || (loadedOwner !== owner && !loadError)) return <section className="kuro-library"><p role="status">Cargando tu biblioteca privada...</p></section>;
   if (loadError) return <section className="kuro-library"><p role="alert">{loadError}</p><button className="kuro-library-primary" onClick={() => window.location.reload()}>Reintentar</button></section>;
@@ -624,6 +656,7 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
       <section className="kuro-library">
         <div className="kuro-library-heading">
           <h2>🧶 Mis patrones</h2>
+          {migrationWarning && <p role="status">{migrationWarning}</p>}
           <p>
             Organiza tus carpetas y mini libros.
           </p>
@@ -640,6 +673,7 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
             <FolderPlus size={18} />
             Nueva carpeta
           </button>
+
 
         </div>
 
@@ -838,10 +872,7 @@ export default function PatternsLibrary({ requestedBookId = null }: PatternsLibr
                 }
               >
                 {book.cover ? (
-                  <img
-                    src={book.cover}
-                    alt={book.title}
-                  />
+                  <PrivateBookCover reference={book.cover} ownerId={owner!} alt={book.title} />
                 ) : (
                   <div className="kuro-library-placeholder">
                     <BookOpen size={36} />
