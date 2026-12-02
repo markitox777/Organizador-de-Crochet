@@ -86,6 +86,7 @@ type SaveStatus =
   | 'error';
 
     const PAGE_WIDTH = 600;
+const REFERENCE_WIDTH = 960;
     
 
 const PAPER_TYPES: {
@@ -245,8 +246,11 @@ function measureTextFrameHeight(frame: HTMLElement, width: number, scale: number
     if (!content) return 0;
     const rect = clone.getBoundingClientRect();
     const textRect = content.getBoundingClientRect();
-    const needed = Math.max(rect.height, clone.scrollHeight,
-      textRect.bottom - rect.top + Math.max(0, content.scrollHeight - content.clientHeight));
+    const parent = frame.parentElement;
+    const displayScale = parent.offsetWidth ? parent.getBoundingClientRect().width / parent.offsetWidth : 1;
+    const visual = displayScale || 1;
+    const needed = Math.max(rect.height / visual, clone.scrollHeight,
+      (textRect.bottom - rect.top) / visual + Math.max(0, content.scrollHeight - content.clientHeight));
     return Math.ceil(needed / scale + 2);
   } finally {
     clone.remove();
@@ -283,11 +287,16 @@ function AutoGrowTextBox({
   // No reduce las dimensiones elegidas manualmente.
   const sizeChangeRef = useRef(onSizeChange);
   sizeChangeRef.current = onSizeChange;
+  const measuredInput = useRef({ content: element.content, width: element.width, style: element.textStyle });
   useEffect(() => {
+    const previous = measuredInput.current;
+    if (previous.content === element.content && previous.width === element.width && previous.style === element.textStyle) return;
+    if (isLocked(element)) return;
     const animation = requestAnimationFrame(() => {
       const frame = containerRef.current?.closest<HTMLElement>('.kuro-element');
       const scale = (pageRef.current?.clientWidth ?? PAGE_WIDTH) / PAGE_WIDTH;
       if (!frame || !scale) return;
+      measuredInput.current = { content: element.content, width: element.width, style: element.textStyle };
       const needed = measureTextFrameHeight(frame, element.width, scale);
       const height = Math.min(pageHeight - element.y, Math.max(element.height, needed));
       if (height > element.height + 1) sizeChangeRef.current(element.width, height);
@@ -371,6 +380,20 @@ export default function BookEditor({
     useState<SaveStatus>('loading');
 
   const pageRef = useRef<HTMLDivElement>(null);
+  const canvasViewportRef = useRef<HTMLDivElement>(null);
+  const [viewportWidth, setViewportWidth] = useState(0);
+  const [zoom, setZoom] = useState(1);
+  useEffect(() => {
+    const node = canvasViewportRef.current;
+    if (!node) return;
+    const measure = () => setViewportWidth(node.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  const fitScale = viewportWidth > 0 ? viewportWidth / REFERENCE_WIDTH : 1;
+  const visualScale = fitScale * zoom;
   const editorRootRef = useRef<HTMLElement>(null);
 
   const interactionRef = useRef<Interaction | null>(
@@ -649,32 +672,6 @@ export default function BookEditor({
     setEditingId(element.id);
   };
 
-  // Ajustar también los marcos cuadrados de imágenes guardadas anteriormente.
-  const fitImageFrame = (pageId: string, elementId: string, source: string, naturalWidth: number, naturalHeight: number) => {
-    if (!bookLoaded || !naturalWidth || !naturalHeight) return;
-    setPages(previous => {
-      let changed = false;
-      const next = previous.map(page => {
-        if (page.id !== pageId) return page;
-        let pageChanged = false;
-        const elements = page.elements.map(item => {
-          if (item.id !== elementId || item.type !== 'image' || item.content !== source || isLocked(item) || item.crop) return item;
-          const factor = Math.min(item.width / naturalWidth, item.height / naturalHeight);
-          if (!Number.isFinite(factor) || factor <= 0) return item;
-          const width = naturalWidth * factor;
-          const height = naturalHeight * factor;
-          if (Math.abs(width - item.width) < 0.01 && Math.abs(height - item.height) < 0.01) return item;
-          pageChanged = true;
-          return { ...item, x: item.x + (item.width - width) / 2, y: item.y + (item.height - height) / 2, width, height };
-        });
-        if (!pageChanged) return page;
-        changed = true;
-        return { ...page, elements };
-      });
-      return changed ? next : previous;
-    });
-  };
-
   const addImage = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -836,8 +833,10 @@ export default function BookEditor({
       const pageWidth = pageRef.current?.clientWidth ?? PAGE_WIDTH;
       const scale = pageWidth / PAGE_WIDTH;
       if (!scale) return;
-      const deltaX = (event.clientX - interaction.pointerX) / scale;
-      const deltaY = (event.clientY - interaction.pointerY) / scale;
+      const pointerScale = (pageRef.current?.getBoundingClientRect().width ?? pageWidth) / PAGE_WIDTH;
+      if (!pointerScale) return;
+      const deltaX = (event.clientX - interaction.pointerX) / pointerScale;
+      const deltaY = (event.clientY - interaction.pointerY) / pointerScale;
 
       // Escalar desde las medidas originales, no desde el movimiento anterior.
       const text = interaction.textScale;
@@ -1775,10 +1774,17 @@ export default function BookEditor({
         }}
       >
         <div className="kuro-page-surround">
+          <div className="kuro-canvas-zoom" aria-label="Zoom de la hoja">
+            <button type="button" aria-label="Alejar" onClick={() => setZoom(value => Math.max(1, value - .25))} disabled={zoom <= 1}>−</button>
+            <button type="button" onClick={() => setZoom(1)} title="Ajustar al ancho">{Math.round(zoom * 100)}%</button>
+            <button type="button" aria-label="Acercar" onClick={() => setZoom(value => Math.min(3, value + .25))} disabled={zoom >= 3}>＋</button>
+          </div>
+          <div className="kuro-canvas-viewport" ref={canvasViewportRef}>
+          <div className="kuro-canvas-size" style={{ width: REFERENCE_WIDTH * visualScale, height: REFERENCE_WIDTH * pageHeight / PAGE_WIDTH * visualScale }}>
           <div
             ref={pageRef}
             className="kuro-paper"
-            style={getPaperStyle(paper)}
+            style={{ ...getPaperStyle(paper), position: 'absolute', top: 0, left: 0, width: REFERENCE_WIDTH, height: REFERENCE_WIDTH * pageHeight / PAGE_WIDTH, maxWidth: 'none', transform: `scale(${visualScale})`, transformOrigin: 'top left' }}
             onPointerDown={event => {
               if (
                 event.target === event.currentTarget
@@ -1869,10 +1875,6 @@ export default function BookEditor({
                           top: `${-100 * cropOf(element).y / cropOf(element).height}%`,
                           objectFit: 'fill', pointerEvents: 'none', userSelect: 'none'
                         } : { width: '100%', height: '100%', objectFit: 'contain', display: 'block', pointerEvents: 'none' }}
-                        onLoad={event => {
-                          const image = event.currentTarget;
-                          fitImageFrame(currentPage.id, element.id, element.content, image.naturalWidth, image.naturalHeight);
-                        }}
                         draggable={false}
                       />
                     </div>
@@ -1912,6 +1914,8 @@ export default function BookEditor({
             )}
           </div>
 
+          </div>
+          </div>
           <div className="kuro-page-label">
             Página {pageIndex + 1}
             {' · '}
