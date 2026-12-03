@@ -16,7 +16,7 @@ import './styles/global.css';
 
 export default function App() {
   const [currentPage, setCurrentPage] = useState<Page>('Inicio');
-  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(() => window.matchMedia('(min-width: 851px)').matches);
   const [requestedBookId, setRequestedBookId] = useState<string | null>(null);
   const [requestedProjectId, setRequestedProjectId] = useState<string | null>(null);
   const [session, setSession] = useState<Session | null>(null);
@@ -51,6 +51,13 @@ export default function App() {
       active = false;
       subscription.unsubscribe();
     };
+  }, []);
+
+  useEffect(() => {
+    const query = window.matchMedia('(min-width: 851px)');
+    const onChange = () => setMenuOpen(false);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
   }, []);
 
   const handleNavigate = (page: Page) => {
@@ -111,7 +118,7 @@ export default function App() {
   return (
     <>
       <Header menuOpen={menuOpen} onToggleMenu={() => setMenuOpen(previous => !previous)} />
-      <div className="layout">
+      <div className={`layout kuro-shell${menuOpen ? ' kuro-shell-menu-open' : ''}`}>
         <Sidebar currentPage={currentPage} onNavigate={handleNavigate} isOpen={menuOpen} />
         <main className="content">
           <div style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: 12, flexWrap: 'wrap', paddingBottom: 12 }}>

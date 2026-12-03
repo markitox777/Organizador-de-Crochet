@@ -1775,7 +1775,7 @@ export default function BookEditor({
       >
         <div className="kuro-page-surround">
           <div className="kuro-canvas-zoom" aria-label="Zoom de la hoja">
-            <button type="button" aria-label="Alejar" onClick={() => setZoom(value => Math.max(1, value - .25))} disabled={zoom <= 1}>−</button>
+            <button type="button" aria-label="Alejar" onClick={() => setZoom(value => Math.max(.25, value - .25))} disabled={zoom <= .25}>−</button>
             <button type="button" onClick={() => setZoom(1)} title="Ajustar al ancho">{Math.round(zoom * 100)}%</button>
             <button type="button" aria-label="Acercar" onClick={() => setZoom(value => Math.min(3, value + .25))} disabled={zoom >= 3}>＋</button>
           </div>
