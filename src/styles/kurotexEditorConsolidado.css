@@ -1701,3 +1701,69 @@
   .kuro-editor .kuro-mobile-navigation { padding: 6px; gap: 4px; }
   .kuro-editor .kuro-mobile-navigation button { padding: 5px 8px; }
 }
+
+/* KUROTEX — posición horizontal de la hoja, independiente del zoom. */
+.kuro-editor .kuro-canvas-viewport {
+  overflow: clip;
+  overflow-clip-margin: 0px;
+}
+.kuro-editor .kuro-canvas-size {
+  margin-inline: 0;
+}
+.kuro-editor .kuro-horizontal-position-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 35;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 5px 2px;
+  background: #f9f0f6;
+}
+.kuro-editor .kuro-horizontal-position-bar input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: #efdae5;
+  border-radius: 4px;
+  cursor: pointer;
+  touch-action: pan-y;
+  direction: ltr;
+}
+.kuro-editor .kuro-horizontal-position-bar input[type="range"]::-webkit-slider-runnable-track {
+  height: 18px;
+  background: #efdae5;
+  border-radius: 4px;
+}
+.kuro-editor .kuro-horizontal-position-bar input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 30%;
+  height: 14px;
+  margin-top: 2px;
+  background: #ce82a7;
+  border: 0;
+  border-radius: 3px;
+  cursor: grab;
+}
+.kuro-editor .kuro-horizontal-position-bar input[type="range"]::-moz-range-track {
+  height: 18px;
+  background: #efdae5;
+  border-radius: 4px;
+}
+.kuro-editor .kuro-horizontal-position-bar input[type="range"]::-moz-range-thumb {
+  width: 30%;
+  height: 14px;
+  background: #ce82a7;
+  border: 0;
+  border-radius: 3px;
+  cursor: grab;
+}
+.kuro-editor .kuro-horizontal-position-bar input[type="range"]:focus-visible {
+  outline: 2px solid #92536f;
+  outline-offset: 2px;
+}

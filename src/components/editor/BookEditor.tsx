@@ -383,6 +383,7 @@ export default function BookEditor({
   const canvasViewportRef = useRef<HTMLDivElement>(null);
   const [viewportWidth, setViewportWidth] = useState(0);
   const [zoom, setZoom] = useState(1);
+  const [horizontalPosition, setHorizontalPosition] = useState(50);
   useEffect(() => {
     const node = canvasViewportRef.current;
     if (!node) return;
@@ -394,6 +395,15 @@ export default function BookEditor({
   }, []);
   const fitScale = viewportWidth > 0 ? viewportWidth / REFERENCE_WIDTH : 1;
   const visualScale = fitScale * zoom;
+  // Desplazamiento exclusivamente visual. No se guarda en el libro.
+  const visualPageWidth = REFERENCE_WIDTH * visualScale;
+  const freeWidth = viewportWidth - visualPageWidth;
+  const horizontalTravel = freeWidth > 1
+    ? freeWidth
+    : Math.max(Math.abs(freeWidth), viewportWidth * .30);
+  const horizontalOffset = viewportWidth > 0
+    ? freeWidth / 2 + (horizontalPosition / 100 - .5) * horizontalTravel
+    : 0;
   const editorRootRef = useRef<HTMLElement>(null);
 
   const interactionRef = useRef<Interaction | null>(
@@ -1780,7 +1790,7 @@ export default function BookEditor({
             <button type="button" aria-label="Acercar" onClick={() => setZoom(value => Math.min(3, value + .25))} disabled={zoom >= 3}>＋</button>
           </div>
           <div className="kuro-canvas-viewport" ref={canvasViewportRef}>
-          <div className="kuro-canvas-size" style={{ width: REFERENCE_WIDTH * visualScale, height: REFERENCE_WIDTH * pageHeight / PAGE_WIDTH * visualScale }}>
+          <div className="kuro-canvas-size" style={{ width: visualPageWidth, height: REFERENCE_WIDTH * pageHeight / PAGE_WIDTH * visualScale, left: horizontalOffset }}>
           <div
             ref={pageRef}
             className="kuro-paper"
@@ -1915,6 +1925,18 @@ export default function BookEditor({
           </div>
 
           </div>
+          </div>
+          <div className="kuro-horizontal-position-bar">
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={1}
+              value={horizontalPosition}
+              aria-label="Posición horizontal de la hoja"
+              aria-valuetext={horizontalPosition === 50 ? 'Centro' : horizontalPosition < 50 ? `Izquierda ${50 - horizontalPosition}` : `Derecha ${horizontalPosition - 50}`}
+              onChange={event => setHorizontalPosition(Number(event.currentTarget.value))}
+            />
           </div>
           <div className="kuro-page-label">
             Página {pageIndex + 1}
